@@ -73,10 +73,12 @@ jobs:
       - name: Test production image with empty data
         run: |
           docker run --rm --network none -v "$PWD/core/tests:/app/core/tests:ro" "$IMAGE:sha-$REV" node --test tests/platform-version-config.test.js
-          docker run -d --name farm-test --memory 512m --cpus 1 --user 1000:1000 \
-            --tmpfs /app/core/data:uid=1000,gid=1000,mode=0700 -p 127.0.0.1:3007:3007 "$IMAGE:sha-$REV"
+          docker run -d --name farm-test --memory 512m --cpus 1 --user 39107:39107 \
+            --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp \
+            --tmpfs /app/core/data:uid=39107,gid=39107,mode=0700 -p 127.0.0.1:3007:3007 "$IMAGE:sha-$REV"
           trap 'docker logs --tail 40 farm-test; docker rm -f farm-test' EXIT
-          curl --fail --retry 12 --retry-delay 2 --retry-connrefused http://127.0.0.1:3007/api/game-version | jq -e '.ok == true'
+          curl -fsS --retry 15 --retry-delay 2 --retry-all-errors --max-time 5 -o version.json http://127.0.0.1:3007/api/game-version
+          jq -e '.ok == true' version.json
           curl -fsS http://127.0.0.1:3007/ | grep -qi '<!doctype html'
       - name: Publish verified image
         env:
@@ -87,3 +89,13 @@ jobs:
           docker push "$IMAGE:sha-$REV"
           docker tag "$IMAGE:sha-$REV" "$IMAGE:latest"
           docker push "$IMAGE:latest"
+      - name: Save short-lived bootstrap copy
+        if: github.event_name != 'schedule'
+        run: docker save "$IMAGE:sha-$REV" | zstd -T2 -3 -o farm.tar.zst
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name != 'schedule'
+        with:
+          name: farm-amd64
+          path: farm.tar.zst
+          compression-level: 0
+          retention-days: 1
