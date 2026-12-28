@@ -8,6 +8,8 @@
 
 主机需要 Docker Compose v2、systemd、Python 3、curl、GnuPG、zstd、util-linux、tar 和 logrotate。固定工作目录为 `/data/qq-farm-bot`，由 root 持有，权限 0700。容器以 UID/GID 39107 运行，需确认该编号空闲。
 
+GHCR 拉取超过 180 秒后，更新器调用 `fetch-archive.sh` 分段下载备用包。最多并行 4 个连接，每个连接限制 512 KiB/s。已完成的分段可以在下一轮复用，只有摘要与发布记录相符的完整文件才能解密。
+
 1. 将 compose.yaml 放在工作目录，创建 ops、state、backups、logs 和 data 子目录。logs 和 data 的所有者为 39107:39107，目录权限 0700。
 2. 复制本目录的脚本、单元文件、轮转配置以及 tools/updater 中的 notify.py 和 update-status.py 到 ops。将归档密钥以 0600 权限放在 state/archive-key。首次空数据启动前在工作目录运行 `python3 ops/init-admin.py`，改密后移除 state/initial-password。
 3. 迁移时先停止旧机的定时器和农场服务，再离线复制整个工作目录并保留文件权限。已有数据时跳过初始化。避免两台机器同时启动同一组账号。

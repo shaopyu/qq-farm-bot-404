@@ -78,9 +78,7 @@ fi
 ref="$repo:sha-$latest"
 load_archive() {
     local archive=state/farm.tar.zst.gpg
-    if [[ ! -f "$archive" ]] || ! echo "$checksum  $archive" | sha256sum --check --status; then
-        timeout 1050 "${download[@]}" --max-time 1000 --max-filesize 536870912 --limit-rate 3M "$channel/farm.tar.zst.gpg?revision=$latest" -o "$archive" || return 1
-    fi
+    timeout 1200 bash ops/fetch-archive.sh || return 1
     echo "$checksum  $archive" | sha256sum --check || return 1
     mkdir -m 700 -p state/gnupg || return 1
     gpg --homedir "$PWD/state/gnupg" --batch --pinentry-mode loopback --passphrase-file state/archive-key \
@@ -89,7 +87,9 @@ load_archive() {
     rm -f state/farm.tar.zst "$archive"
 }
 status running prepare '正在获取已验证的镜像'
-if ! docker image inspect "$ref" >/dev/null 2>&1 && ! timeout 900 docker pull -q "$ref"; then
+if ! docker image inspect "$ref" >/dev/null 2>&1 &&
+   { [[ -s state/farm.tar.zst.gpg || $(cat state/parts/000.id 2>/dev/null || :) == "$checksum" ]] ||
+     ! timeout 180 docker pull -q "$ref"; }; then
     echo 'Using encrypted release'
     if ! load_archive; then
         status failed prepare '镜像下载或校验失败，保留现有版本'
