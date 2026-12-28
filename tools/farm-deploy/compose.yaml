@@ -1,0 +1,38 @@
+name: qq-farm-bot
+services:
+  farm:
+    image: qq-farm-local:current
+    pull_policy: never
+    container_name: qq-farm-bot
+    user: "39107:39107"
+    restart: unless-stopped
+    init: true
+    cpus: 1.0
+    mem_limit: 512m
+    memswap_limit: 640m
+    pids_limit: 128
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777,noexec,nosuid,nodev
+    ports:
+      - "127.0.0.1:3007:3007"
+    volumes:
+      - ./data:/app/core/data
+      - ./logs:/app/core/data/logs
+    environment:
+      TZ: Asia/Shanghai
+      NODE_ENV: production
+      ADMIN_PORT: "3007"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3007/api/game-version"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

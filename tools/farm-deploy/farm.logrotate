@@ -1,0 +1,11 @@
+/data/qq-farm-bot/logs/*.log {
+    su root root
+    daily
+    maxsize 20M
+    rotate 7
+    compress
+    delaycompress
+    copytruncate
+    missingok
+    notifempty
+}

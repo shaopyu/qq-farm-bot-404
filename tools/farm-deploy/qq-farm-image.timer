@@ -1,0 +1,11 @@
+[Unit]
+Description=Check QQ farm image every five minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=5min
+AccuracySec=10s
+Unit=qq-farm-image.service
+
+[Install]
+WantedBy=timers.target

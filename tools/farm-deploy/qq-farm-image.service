@@ -1,0 +1,15 @@
+[Unit]
+Description=Update QQ farm image and verify health
+After=docker.service network-online.target
+RequiresMountsFor=/data/qq-farm-bot
+ConditionPathExists=/data/qq-farm-bot/compose.yaml
+
+[Service]
+Type=oneshot
+WorkingDirectory=/data/qq-farm-bot
+ExecStart=/usr/bin/bash ops/update.sh
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=40%
+TimeoutStartSec=45min
