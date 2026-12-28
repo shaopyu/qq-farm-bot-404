@@ -1,0 +1,89 @@
+name: Farm image
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+
+permissions: {}
+concurrency:
+  group: farm-production
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'shaopyu/qq-farm-bot-404' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    outputs:
+      revision: ${{ steps.revision.outputs.sha }}
+    steps:
+      - name: Check upstream
+        id: check
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          count=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...muyuewang:main" --jq .ahead_by)
+          echo "ahead=$count" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.check.outputs.ahead > 0
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Merge upstream without changing CI permissions or workflows
+        if: steps.check.outputs.ahead > 0
+        run: |
+          git fetch --no-tags https://github.com/muyuewang/qq-farm-bot-404.git main
+          git diff --quiet HEAD...FETCH_HEAD -- .github/workflows || { echo 'Upstream workflow changes require review'; exit 1; }
+          git -c user.name=github-actions[bot] -c user.email=41898282+github-actions[bot]@users.noreply.github.com merge --no-edit FETCH_HEAD
+          git push origin HEAD:main
+      - id: revision
+        if: github.event_name != 'schedule' || steps.check.outputs.ahead > 0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: sync
+    if: needs.sync.outputs.revision != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/shaopyu/qq-farm-bot-404
+      REV: ${{ needs.sync.outputs.revision }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.REV }}
+          persist-credentials: false
+      - name: Build Linux amd64
+        run: |
+          docker build --target web-builder -f core/Dockerfile -t farm-web-check .
+          docker run --rm --network none farm-web-check pnpm -C web typecheck
+          docker build -f core/Dockerfile -t "$IMAGE:sha-$REV" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$REV" .
+      - name: Test production image with empty data
+        run: |
+          docker run --rm --network none -v "$PWD/core/tests:/app/core/tests:ro" "$IMAGE:sha-$REV" node --test tests/platform-version-config.test.js
+          docker run -d --name farm-test --memory 512m --cpus 1 --user 1000:1000 \
+            --tmpfs /app/core/data:uid=1000,gid=1000,mode=0700 -p 127.0.0.1:3007:3007 "$IMAGE:sha-$REV"
+          trap 'docker logs --tail 40 farm-test; docker rm -f farm-test' EXIT
+          curl --fail --retry 12 --retry-delay 2 --retry-connrefused http://127.0.0.1:3007/api/game-version | jq -e '.ok == true'
+          curl -fsS http://127.0.0.1:3007/ | grep -qi '<!doctype html'
+      - name: Publish verified image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$REV"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:sha-$REV"
+          docker tag "$IMAGE:sha-$REV" "$IMAGE:latest"
+          docker push "$IMAGE:latest"
