@@ -53,11 +53,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
-      contents: read
+      contents: write
       packages: write
     env:
       IMAGE: ghcr.io/shaopyu/qq-farm-bot-404
       REV: ${{ needs.sync.outputs.revision }}
+      BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -80,22 +81,30 @@ jobs:
           curl -fsS --retry 15 --retry-delay 2 --retry-all-errors --max-time 5 -o version.json http://127.0.0.1:3007/api/game-version
           jq -e '.ok == true' version.json
           curl -fsS http://127.0.0.1:3007/ | grep -qi '<!doctype html'
-      - name: Publish verified image
+      - name: Prepare encrypted deployment archive
+        env:
+          ARCHIVE_KEY: ${{ secrets.FARM_ARCHIVE_KEY }}
+        run: |
+          set -eo pipefail
+          test -n "$ARCHIVE_KEY"
+          docker save "$IMAGE:sha-$REV" | zstd -T2 -3 | \
+            gpg --batch --pinentry-mode loopback --passphrase-fd 3 3<<<"$ARCHIVE_KEY" \
+            --symmetric --cipher-algo AES256 --compress-algo none -o farm.tar.zst.gpg
+          echo "$REV $(sha256sum farm.tar.zst.gpg | cut -d ' ' -f1)" > farm.version
+      - name: Publish encrypted fallback
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$REV"
+          gh release view farm-channel >/dev/null 2>&1 || gh release create farm-channel --target "$REV" \
+            --prerelease --title "Farm deployment channel" --notes "Encrypted deployment image for the farm service."
+          gh release upload farm-channel farm.tar.zst.gpg --clobber
+          gh release upload farm-channel farm.version --clobber
+      - name: Publish GHCR mirror
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE:sha-$REV"
+          docker push --platform linux/amd64 "$IMAGE:sha-$REV"
           docker tag "$IMAGE:sha-$REV" "$IMAGE:latest"
-          docker push "$IMAGE:latest"
-      - name: Save short-lived bootstrap copy
-        if: github.event_name != 'schedule'
-        run: docker save "$IMAGE:sha-$REV" | zstd -T2 -3 -o farm.tar.zst
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: github.event_name != 'schedule'
-        with:
-          name: farm-amd64
-          path: farm.tar.zst
-          compression-level: 0
-          retention-days: 1
+          docker push --platform linux/amd64 "$IMAGE:latest"
