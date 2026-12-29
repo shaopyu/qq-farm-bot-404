@@ -8,7 +8,9 @@ function getApiErrorMessage(cause: any, fallback: string): string {
   return String(data?.errorMessage || data?.error || cause?.message || fallback)
 }
 
-export type RestaurantSection = 'overview' | 'personal' | 'recipes' | 'warehouse' | 'work' | 'friends' | 'mall'
+export type RestaurantSection = 'overview' | 'opening' | 'battlePass' | 'activity' | 'personal' | 'recipes' | 'warehouse' | 'work' | 'friends' | 'mall' | 'decor' | 'myTasks'
+/** 侧栏入口对应的餐厅大分区；个人、活动下再用页内页签细分到 RestaurantSection。 */
+export type RestaurantPage = 'overview' | 'personal' | 'friends' | 'activity' | 'mall' | 'recipes'
 
 export interface RestaurantOperationResult {
   status: 'confirmed' | 'skipped'
@@ -21,6 +23,8 @@ export interface RestaurantOperationResult {
   rewards?: Array<{ itemId: number, name: string, amount: number, amountText?: string, icon?: string }>
   visit?: any
   layoutPreview?: any
+  previewResign?: any
+  trustCheck?: any
 }
 
 export const useRestaurantStore = defineStore('restaurant', () => {
