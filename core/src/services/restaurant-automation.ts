@@ -28,6 +28,8 @@ function resetSchedule() {
     nextFull = nextClaim = nextStudyWake = Infinity;
     retryAt = failureCount = 0;
     lastClaimPassAt = null;
+    lastRecallBlockMsg = '';
+    try { require('./restaurant/auto-social').clearStudyTuitionBlock?.(); } catch { /* ignore */ }
 }
 function nextRunAt() {
     return queued ? Infinity : Math.max(retryAt, Math.min(nextClaim, nextFull, nextStudyWake));
@@ -39,17 +41,28 @@ const STUDY_WAKE_BUFFER_MS = 5_000;
 let lastStudyAttemptAt = 0;
 let lastSkipDay = '';
 let lastSkipReason = '';
+let lastStudySkipMsg = '';
+let lastRecallBlockMsg = '';
 let notifyHooksInstalled = false;
 let lastClaimPassAt: number | null = null;
 const errorLogDays = new Map<string, string>();
 
-interface StepOutcome { detail: string, changed: boolean, studyEndAtMs?: number }
+interface StepOutcome { detail: string, changed: boolean, studyEndAtMs?: number, retryAfterMs?: number, incomplete?: boolean, blocked?: boolean }
 const keep = (detail: string): StepOutcome => ({ detail, changed: true });
 const quiet = (detail: string): StepOutcome => ({ detail, changed: false });
 
 function scheduleStudyWake(endAtMs: number): void {
     if (!Number.isFinite(endAtMs) || endAtMs <= 0 || !Number.isFinite(nextFull)) return;
     const target = Math.max(Date.now() + 2_000, endAtMs + STUDY_WAKE_BUFFER_MS);
+    if (target < nextStudyWake) {
+        nextStudyWake = target;
+        wake();
+    }
+}
+
+function scheduleStudyRetry(delayMs: number): void {
+    if (!Number.isFinite(delayMs) || delayMs <= 0 || !Number.isFinite(nextFull)) return;
+    const target = Date.now() + Math.max(2_000, delayMs);
     if (target < nextStudyWake) {
         nextStudyWake = target;
         wake();
@@ -724,10 +737,25 @@ async function runRestaurantAutomationInner(automation: any, options: RunOptions
                 if (!outcome || !outcome.detail) return;
                 if (outcome.changed) {
                     changedSteps += 1;
+                    if (event === 'restaurant_auto_study') lastStudySkipMsg = '';
+                    if (event === 'restaurant_auto_recall_study' && !outcome.blocked) lastRecallBlockMsg = '';
                     logEvent(event, `餐厅自动化「${label}」完成：${outcome.detail}`, 'ok');
                 } else {
                     quietSteps += 1;
                     if (event === 'restaurant_auto_research') problems.push(`${label}：${outcome.detail}`);
+                    if (event === 'restaurant_auto_recall_study' && outcome.blocked) {
+                        problems.push(`${label}：${outcome.detail}`);
+                        if (outcome.detail !== lastRecallBlockMsg) {
+                            lastRecallBlockMsg = outcome.detail;
+                            logEvent(event, `餐厅自动化「${label}」暂停等待处理：${outcome.detail}`, 'error');
+                        }
+                    }
+                    if (event === 'restaurant_auto_study'
+                        && !outcome.detail.startsWith('已有偷师进行中')
+                        && outcome.detail !== lastStudySkipMsg) {
+                        lastStudySkipMsg = outcome.detail;
+                        logEvent(event, `餐厅自动化「${label}」暂未派出：${outcome.detail}`, 'skip');
+                    }
                 }
             } catch (cause: any) {
                 if (cause?.outcomeUnknown || cause?.code === 'RESTAURANT_FRIEND_LEAVE_UNCONFIRMED') halted = true;
@@ -827,22 +855,26 @@ async function runRestaurantAutomationInner(automation: any, options: RunOptions
                 () => autoHire(auto, guard));
         }
         let recalled = false;
+        let recallBlocked = false;
         const fastStudy = auto.restaurant_auto_study_fast === true;
         await runStep('召回已完成偷师', 'restaurant_auto_recall_study', auto.restaurant_auto_recall_study === true, async () => {
-            const result = await runRecall(snapshot, auto);
+            const result = await runRecall(snapshot, auto, guard);
             recalled = result.changed;
-            // 极速偷师开启时，刚召回空出偷师位就立刻清掉冷却，让下面的派遣步骤无缝开下一道。
-            if (recalled && fastStudy) lastStudyAttemptAt = 0;
+            recallBlocked = Boolean(result.blocked);
+            // 刚召回空出偷师位就立刻清掉冷却，让下面的派遣步骤无缝开下一道。
+            if (recalled) lastStudyAttemptAt = 0;
             return result;
         });
         if (!studyHandoffOnly) {
             await runStep('好友餐厅巡查', 'restaurant_auto_patrol',
                 auto.restaurant_auto_patrol === true || auto.restaurant_auto_mooch === true || auto.restaurant_auto_place_items === true,
-                () => runFriendPatrol(snapshot, auto));
+                () => runFriendPatrol(snapshot, auto, guard));
         }
         let nextStudyEndAtMs = 0;
+        let studyRetryAfterMs = 0;
+        let latestStudyDispatches = snapshot.studyDispatches;
         const studyCooldownMs = fastStudy ? STUDY_FAST_COOLDOWN_MS : STUDY_ATTEMPT_COOLDOWN_MS;
-        const studyCooldownReady = (fastStudy && (recalled || studyHandoffOnly))
+        const studyCooldownReady = recalled || studyHandoffOnly
             || Date.now() - lastStudyAttemptAt >= studyCooldownMs;
         await runStep('派遣偷师', 'restaurant_auto_study',
             auto.restaurant_auto_study === true && studyCooldownReady,
@@ -850,14 +882,22 @@ async function runRestaurantAutomationInner(automation: any, options: RunOptions
                 // Recall changes both available seats and recipe proficiency.
                 const studyState = recalled ? await getState('recipes') : snapshot;
                 if (!studyState?.exists) return quiet('偷师进度未确认');
+                latestStudyDispatches = studyState.studyDispatches;
                 const res = await runStudy(studyState, auto, guard, () => { lastStudyAttemptAt = Date.now(); });
                 if (res?.studyEndAtMs) nextStudyEndAtMs = res.studyEndAtMs;
+                if (res?.retryAfterMs) studyRetryAfterMs = res.retryAfterMs;
                 return res;
             });
-        // 仅在开启极速偷师时按当前进行中/新派遣的偷师结束时间安排准点唤醒，学完立刻接力下一道。
-        if (fastStudy && (auto.restaurant_auto_recall_study === true || auto.restaurant_auto_study === true) && !options.manual) {
-            const wakeEndMs = nextStudyEndAtMs || extractActiveStudyEndMs(snapshot.studyDispatches);
-            if (wakeEndMs > 0) scheduleStudyWake(wakeEndMs);
+        // 按当前进行中/新派遣的偷师结束时间安排准点唤醒；若因待缴学费受阻且无进行中任务，不再高频空转唤醒。
+        if (!options.manual) {
+            const wakeEndMs = recallBlocked && !recalled
+                ? 0
+                : (nextStudyEndAtMs || extractActiveStudyEndMs(latestStudyDispatches));
+            if (wakeEndMs > 0 && fastStudy && (auto.restaurant_auto_recall_study === true || auto.restaurant_auto_study === true)) {
+                scheduleStudyWake(wakeEndMs);
+            } else if (wakeEndMs === 0 && !recallBlocked && studyRetryAfterMs > 0 && auto.restaurant_auto_study === true) {
+                scheduleStudyRetry(studyRetryAfterMs);
+            }
         }
 
         const summary = `餐厅自动化本轮结束：执行 ${changedSteps} 项，无变化 ${quietSteps} 项，失败 ${failedSteps} 项，跳过 ${skippedSteps} 项`;
