@@ -308,6 +308,10 @@ onMounted(async () => {
       aria-label="设置分区"
     />
 
+    <p v-if="wxKickoutReloginStatus?.blocked" role="alert" class="rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:bg-amber-950/50 dark:text-amber-200">
+      当前账号的微信授权已失效。请重新扫码授权，避免断线或重启后无法自动登录。
+    </p>
+
     <div class="ui-card overflow-hidden">
       <div class="p-4 sm:p-5">
         <!-- 账号管理 -->
@@ -398,6 +402,9 @@ onMounted(async () => {
             @open-docs="openChannelDocs"
             @test="handleTestOffline"
           />
+          <p class="text-xs text-[var(--text-3)]">
+            微信授权失效或重新扫码恢复授权时，将通过下线提醒渠道通知你。
+          </p>
           <WxKickoutReloginCard
             v-model:config="wxKickoutReloginConfig"
             :status="wxKickoutReloginStatus"

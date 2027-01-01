@@ -13,7 +13,7 @@
                 │ 共享数据卷 qq-farm-data
 ┌───────────────┴───────────────────────┐
 │ 宿主机更新器                                    │
-│ update-check.sh  定时 fetch + 写状态 + Bark 通知  │
+│ update-check.sh  定时 fetch + 写状态 + 更新通知   │
 │ update-agent.sh  由 .path/.timer 触发，消费请求     │
 │ update-apply.sh  快进合并 + 构建 + 重启 + 健康检查  │
 └───────────────────────────────────────┘
@@ -38,7 +38,7 @@ install -m 755 tools/updater/update-check.sh \
                tools/updater/update-apply.sh \
                tools/updater/update-agent.sh \
                /opt/qq-farm-bot-ops/
-install -m 755 tools/updater/update-status.py tools/updater/notify.py /opt/qq-farm-bot-ops/
+install -m 755 tools/updater/update-status.py tools/updater/notify.py tools/updater/auth-guard.py /opt/qq-farm-bot-ops/
 
 # 2. 先手动跑一次检查，确认权限与路径正确
 /opt/qq-farm-bot-ops/update-check.sh
@@ -75,15 +75,29 @@ systemctl enable --now qq-farm-bot-update.timer \
 
 数据卷路径不同的部署，除了设置 `DATA`，还要同步修改 `qq-farm-bot-update-agent.path` 里的两个 `PathExists=`。
 
-## 通知
+## 宿主机镜像更新前的微信授权检查
+
+自定义镜像更新器可在下载前、停容器前各执行一次 `DATA_DIR="$DATA" python3 -I "$OPS/auth-guard.py"`。使用有权读取数据卷的应用用户运行。返回非零时保留当前容器，将面板状态设为 `failed`、步骤设为 `auth_guard`，下一轮重新检查。通过 `notify.py "更新暂缓" "原因" --auth-guard` 发送的提醒遵守下线开关，同一次暂缓只需通知一次。
+
+检查仅使用本地数据，不请求微信服务。对自动启动的微信账号，缺少可复用凭据、授权已阻断、有效期不足三分钟或状态不明时暂缓。重新扫码或续期成功后可恢复。通过检查不能保证微信服务一定接受下一次登录。此检查由镜像更新器调用，与下方基于 Git 的更新流程独立。
+
+## Server 酱和 Bark 通知
+
+更新器复用「设置 → 离线设置」的下线提醒配置。选择「Server 酱」并填写 SendKey（支持 SCT 和 sctp），也可继续使用 Bark。脚本从 `store.json` 读取，不需要单独保存密钥。其他渠道仅供应用内推送。
+
+微信授权失效和重新扫码恢复授权时会通过下线提醒渠道通知。正常续期不通知。授权恢复表示重新取得了可复用凭据，实际登录状态以面板为准。
+
+### 尚未升级 `notify.py` 的旧版更新器
 
 默认复用面板「设置 → 下线提醒」里已经配置好的 Bark token（从 `store.json` 读取，不需要额外保存密钥）；未配置 Bark 时静默跳过。`update-check.sh --test-notify` 和 `update-apply.sh --test-notify` 可以手动测试通知链路。
+
+## 自动更新
 
 `AUTO_APPLY` 默认关闭：更新会重建容器并短暂中断服务，而微信扫码换来的登录 Code 是一次性的（见 [wechat-connection.md](wechat-connection.md)），更新后通常需要重新扫码。把更新时机留给用户更稳妥；确实需要无人值守时再打开。
 
 ## 失败与回滚
 
-`update-apply.sh` 在每一步失败时都会保持旧版本并推送 Bark：
+`update-apply.sh` 失败时保留或恢复旧版本并尝试发送通知。
 
 - `git merge --ff-only` 失败（部署目录有本地提交或历史分叉）→ 不改动代码。
 - 镜像构建失败 → `git reset --hard` 回退源码。
@@ -103,4 +117,4 @@ systemctl enable --now qq-farm-bot-update.timer \
 
 - 脚本以 root 运行，只执行 `git fetch/merge/reset` 与 `docker compose build/up`；不执行上游代码里的任意新命令。
 - 面板侧的三个接口都在管理员鉴权之后；请求文件只被宿主机 agent 消费，写入内容固定为时间戳。
-- 通知只读取面板自己的 Bark 配置，不额外保存任何密钥。
+- 通知只读取面板的推送配置，不额外保存任何密钥。

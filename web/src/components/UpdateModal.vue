@@ -114,6 +114,9 @@ useModalFocus(() => updateStore.modalOpen, surface, close)
           <p v-if="succeeded" class="mt-4 rounded-lg bg-emerald-50 px-3 py-2 text-xs text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
             {{ status.message || '更新完成' }}，如页面数据未刷新请手动刷新。
           </p>
+          <p v-else-if="status.step === 'auth_guard'" role="alert" class="mt-4 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+            {{ status.message || '微信授权检查未通过，已暂缓更新。' }}
+          </p>
           <p v-else-if="failed" class="mt-4 rounded-lg bg-red-50 px-3 py-2 text-xs text-red-600 dark:bg-red-950/40 dark:text-red-300">
             {{ status.message || '更新失败' }}
           </p>
@@ -127,7 +130,7 @@ useModalFocus(() => updateStore.modalOpen, surface, close)
               </li>
             </ul>
             <p class="mt-3 text-[12px] text-amber-700 leading-5 dark:text-amber-300">
-              更新会重建容器并短暂中断服务。微信账号的登录 Code 是一次性的，更新后需要重新扫码。
+              更新会重建容器并短暂中断服务。微信账号若没有可复用的授权，更新后需要重新扫码。
             </p>
           </template>
           <p v-else-if="notInstalled" class="mt-4 text-xs text-[var(--text-3)] leading-5">

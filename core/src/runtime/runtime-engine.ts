@@ -117,6 +117,7 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
 
     wxRecovery = createWxKickoutRecoveryService({
         store,
+        sendConfiguredPush,
         credentialStore: wxCredentialStore,
         startWorker,
         isAccountRunning: (accountId: string) => !!workers[accountId],

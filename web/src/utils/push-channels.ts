@@ -14,6 +14,9 @@ export interface PushFieldDef {
 
 /** qinglong 新增渠道的必填/可选字段；path 为 endpoint/token 或 params.<key>。 */
 export const NEW_CHANNEL_FIELDS: Record<string, PushFieldDef[]> = {
+  serverchan: [
+    { path: 'token', label: 'Server 酱 SendKey', type: 'password', placeholder: '填写 SendKey，无需填写完整网址', required: true },
+  ],
   gotify: [
     { path: 'endpoint', label: 'Gotify 服务器地址', placeholder: '如 https://push.example.de:8080', required: true },
     { path: 'token', label: '应用 Token', type: 'password', required: true },

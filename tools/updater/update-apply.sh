@@ -2,7 +2,7 @@
 # Fast-forward the deployed checkout to upstream and rebuild the container.
 # - Does nothing (and sends no notification) when already up to date.
 # - Keeps the previous image as qq-farm-bot:rollback and reverts on failure.
-# - Sends a Bark message on success and on every failed update.
+# - Sends a ServerChan/Bark message on success and on every failed update.
 # Requires REPO to be a clean git checkout tracking UPSTREAM_BRANCH.
 set -Eeuo pipefail
 
@@ -32,9 +32,9 @@ notify() {
     [ -f "$NOTIFY" ] || return 0
     local rc=0
     python3 "$NOTIFY" "$1" "$2" >>"$LOG" 2>&1 || rc=$?
-    # 2 = no Bark settings in the panel; notification is optional.
+    # 2 = no supported settings in the panel; notification is optional.
     if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then
-        log "bark notify failed: $1 / $2"
+        log "notify failed: $1 / $2"
     fi
 }
 set_status() { python3 "$OPS/update-status.py" "$@" >>"$LOG" 2>&1 || true; }

@@ -37,6 +37,14 @@ const LOGIN_BUFFER_RESCAN_FAILURES = 3;
 
 interface RecoveryDeps {
     store: any;
+    sendConfiguredPush?: (payload: {
+        title: string;
+        content: string;
+        accountId: string;
+        accountName: string;
+        logLabel: string;
+        candidates: { type: 'offline'; title: string; content: string }[];
+    }) => Promise<void> | void;
     credentialStore: any;
     startWorker: (account: any) => boolean;
     isAccountRunning?: (accountId: string) => boolean;
@@ -86,6 +94,8 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
     const credentialLocks = new Map<string, Promise<any>>();
     const keepaliveFailures = new Map<string, number>();
     const loginBufferRejections = new Map<string, number>();
+    // 扫码绑定在回调前就覆盖了旧凭据。保留上次失效状态，重启时从已有阻断标记恢复。
+    const awaitingRebind = new Set<string>();
     const preflightGovernor = createPreflightGovernor(now);
     let shutdownRequested = false;
     let shutdownEpoch = 0;
@@ -209,6 +219,27 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         });
     }
 
+    async function remindAuthorization(accountId: string, accountName: string, restored: boolean): Promise<void> {
+        const title = restored ? '微信授权已恢复' : '微信授权已失效';
+        const content = restored
+            ? '已保存新的微信授权，启动时可重新获取登录凭据。账号在线状态请以面板为准。'
+            : '请在农场助手中为该账号重新扫码授权。即使当前仍在线，断线或重启后也可能无法自动登录。';
+        try {
+            // 当前部署版直接读取标题和正文，上游新版按候选类型过滤通知。
+            if (store.getOfflineReminder?.()?.notificationTypes?.offline === false) return;
+            await deps.sendConfiguredPush?.({
+                title,
+                content,
+                accountId,
+                accountName: accountName || accountId,
+                logLabel: '微信授权提醒',
+                candidates: [{ type: 'offline', title, content }],
+            });
+        } catch {
+            safeLog('错误', '微信授权提醒发送失败，请检查下线提醒配置', { accountId });
+        }
+    }
+
     function blockCredential(accountId: string, accountName = ''): void {
         const key = keyOf(accountId);
         try { credentialStore.markBlocked(key); } catch {}
@@ -218,6 +249,10 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         loginBufferRejections.delete(key);
         bumpGeneration(key);
         safeAccountLog('wx_credential_blocked', '微信授权已明确失效，请重新扫码后再启用自动连回', key, accountName);
+        if (!awaitingRebind.has(key)) {
+            awaitingRebind.add(key);
+            void remindAuthorization(key, accountName, false);
+        }
     }
 
     function randomBetween(minMs: number, maxMs: number): number {
@@ -955,7 +990,12 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         armKeepalive(key, 'normal');
         const account = findAccount(key);
         safeAccountLog('wx_credential_bound', '已保存微信自动连回凭据', key, account?.name || '');
-        return getStatus(key);
+        const status = getStatus(key);
+        if (status.bound && status.credentialReady && status.autoReconnect && !status.blocked
+            && status.expiresAt > now() && awaitingRebind.delete(key)) {
+            void remindAuthorization(key, account?.name || '', true);
+        }
+        return status;
     }
 
     function onManualStart(accountId: string): void {
@@ -983,6 +1023,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
 
     function forgetAccount(accountId: string): void {
         const key = keyOf(accountId);
+        awaitingRebind.delete(key);
         bumpGeneration(key);
         clearRelogin(key);
         scheduler.clear(keepaliveTaskName(key));
@@ -1021,7 +1062,11 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         try { ids = credentialStore.listAccountIds(); } catch { return 0; }
         for (const id of ids) {
             const account = findAccount(id);
-            if (!account || !isWxPlatform(account.platform) || isBlocked(id)) continue;
+            if (!account || !isWxPlatform(account.platform)) continue;
+            if (isBlocked(id)) {
+                awaitingRebind.add(id);
+                continue;
+            }
             // 旧应用宝保持原行为：关闭连回时不重新排程；应用宝2预检常开，不受连回开关影响。
             let record: any = null;
             try { record = credentialStore.get(id); } catch {}

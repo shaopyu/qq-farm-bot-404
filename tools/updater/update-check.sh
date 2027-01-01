@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Check the deployed checkout against the upstream repository and publish the
 # result for the panel (see docs/updater.md). Never pulls, builds or restarts.
-# Sends one Bark message per new batch of upstream commits, using the token the
+# Sends one ServerChan/Bark message per new batch of upstream commits, using the token the
 # panel already stores for offline reminders.
 # Set AUTO_APPLY=1 to run update-apply.sh when a new commit appears.
 set -Eeuo pipefail
@@ -27,9 +27,9 @@ notify() {
     [ -f "$NOTIFY" ] || return 0
     local rc=0
     python3 "$NOTIFY" "$1" "$2" >>"$LOG" 2>&1 || rc=$?
-    # 2 = no Bark settings in the panel; notification is optional.
+    # 2 = no supported settings in the panel; notification is optional.
     if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then
-        log "bark notify failed: $1"
+        log "notify failed: $1"
     fi
 }
 
@@ -101,7 +101,7 @@ fi
 
 TITLE="QQ农场上游有更新"
 [ "$COUNT" -gt 0 ] && TITLE="QQ农场上游有更新（${COUNT} 个提交）"
-BODY=$(printf '变更摘要：\n%s%s\n\n可在面板中一键更新（会重建容器，微信账号需要重新扫码）。' "$SUBJECTS" "$SUFFIX")
+BODY=$(printf '变更摘要：\n%s%s\n\n更新会重建容器，微信账号缺少可复用授权时需重新扫码。' "$SUBJECTS" "$SUFFIX")
 notify "$TITLE" "$BODY"
 echo "$REMOTE" >"$SEEN_FILE"
 log "notified upstream update ${LAST:0:7}..${REMOTE:0:7} (${COUNT} commits)"

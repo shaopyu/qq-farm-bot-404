@@ -117,6 +117,7 @@ function createHarness(t, options = {}) {
     let running = options.running ?? false;
     const scheduler = fakeScheduler(nowRef);
     const store = {
+        getOfflineReminder: options.getOfflineReminder,
         getAccounts: () => ({ accounts: accounts.map(account => ({ ...account })) }),
         addOrUpdateAccount: patch => {
             const account = accounts.find(item => String(item.id) === String(patch.id));
@@ -181,6 +182,7 @@ function createHarness(t, options = {}) {
     };
     const service = createWxKickoutRecoveryService({
         store,
+        sendConfiguredPush: options.sendConfiguredPush,
         credentialStore,
         scheduler,
         now: () => nowRef.value,
@@ -328,7 +330,9 @@ test('应用宝2预检常开：自动连回开关关闭只停连回排程，仍�
 });
 
 test('应用宝2预检：标记为失效/阻断后停止自动重试并提示重新扫码，重新绑定解除', async t => {
+    const pushes = [];
     const h = createHarness(t, {
+        sendConfiguredPush: payload => pushes.push(payload),
         running: true,
         expiresAt: NOW + 4 * MINUTE,
         tokenRefreshImpl: async () => {
@@ -351,6 +355,11 @@ test('应用宝2预检：标记为失效/阻断后停止自动重试并提示重
     assert.equal(h.logs.some(entry => entry.tag === '错误' && entry.msg.includes('重新扫码')), true);
     assert.equal(h.accountLogs.some(entry => entry.action === 'auto_code_preflight'), false);
     assert.equal(h.credentialStore.get('1').refreshToken, 'rt1', '失败回滚前旧值未被误判为轮换成功');
+    h.service.rescheduleAll();
+    assert.equal(pushes.length, 1);
+    assert.equal(pushes[0].accountId, '1');
+    assert.equal(pushes[0].candidates[0].type, 'offline');
+    assert.match(pushes[0].candidates[0].title, /授权已失效/);
 
     h.credentialStore.set('1', makeCredential({
         loginBuffer: 'lb-new',
@@ -360,11 +369,66 @@ test('应用宝2预检：标记为失效/阻断后停止自动重试并提示重
         observedAt: h.nowRef.value + 1,
     }));
     const status = h.service.bindCredential('1');
+    h.service.bindCredential('1');
+    assert.equal(pushes.length, 2);
+    assert.match(pushes[1].candidates[0].title, /授权已恢复/);
+    assert.doesNotMatch(JSON.stringify(pushes), /-109|openid-1|lb-new|rt-new|rt1|old-code/);
     assert.equal(status.blocked, false);
     assert.equal(status.bound, true);
     assert.equal(status.provider, 'appstore2');
     assert.equal(h.scheduler.has('wx_keepalive_1'), true);
     assert.equal(h.scheduler.getDelay('wx_keepalive_1'), PREFLIGHT_TICK_MS);
+});
+
+test('微信授权提醒沿用下线开关和 Server 酱，重启后仅在可用授权重新绑定时发恢复通知', async t => {
+    const { createReloginReminderService } = require('../dist/runtime/relogin-reminder');
+    for (const offline of [true, false]) {
+        const sent = [];
+        const getOfflineReminder = () => ({
+            channel: 'serverchan', token: 'SCTfixture', notificationTypes: { offline },
+        });
+        const reminder = createReloginReminderService({
+            store: { getOfflineReminder },
+            log() {},
+            sendIntervalMs: 0, sendJitterMs: 0,
+            sendPushooMessage: async payload => { sent.push(payload); return { ok: true }; },
+        });
+        const h = createHarness(t, { getOfflineReminder, sendConfiguredPush: reminder.sendConfiguredPush });
+        h.service.bindCredential('1');
+        h.credentialStore.markBlocked('1');
+        h.service.rescheduleAll();
+        h.credentialStore.set('1', makeCredential({ refreshToken: '' }));
+        h.service.bindCredential('1');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(sent.length, 0);
+        h.credentialStore.set('1', makeCredential());
+        h.service.bindCredential('1');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(sent.length, offline ? 1 : 0);
+        if (offline) {
+            assert.equal(sent[0].channel, 'serverchan');
+            assert.equal(sent[0].token, 'SCTfixture');
+            assert.match(sent[0].title, /微信授权已恢复 应用宝2账号/);
+        }
+    }
+});
+
+test('临时续期失败不报授权失效，推送异常也不影响明确失效的处理', async t => {
+    for (const revoked of [false, true]) {
+        let calls = 0;
+        const h = createHarness(t, {
+            running: true,
+            expiresAt: NOW + 4 * MINUTE,
+            tokenRefreshImpl: async () => { throw new Error(revoked ? 'code=-109' : 'timeout'); },
+            sendConfiguredPush: async () => { calls++; throw new Error('secret-sendkey'); },
+        });
+        h.service.rescheduleAll();
+        await h.scheduler.run('wx_keepalive_1');
+        assert.equal(h.tokenRefreshes.length, 1);
+        assert.equal(h.credentialStore.isBlocked('1'), revoked);
+        assert.equal(calls, revoked ? 1 : 0);
+        assert.doesNotMatch(JSON.stringify(h.logs), /secret-sendkey/);
+    }
 });
 
 test('应用宝2预检：动态退避按剩余寿命推进，连续三次失败熔断到 UTC+8 自然日', async t => {
