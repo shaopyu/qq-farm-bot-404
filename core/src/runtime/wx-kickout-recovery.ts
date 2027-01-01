@@ -46,7 +46,7 @@ interface RecoveryDeps {
         candidates: { type: 'offline'; title: string; content: string }[];
     }) => Promise<void> | void;
     credentialStore: any;
-    startWorker: (account: any) => boolean;
+    startWorker: (account: any, onResult?: (result: 'online' | 'exited' | 'deleted') => void) => boolean;
     isAccountRunning?: (accountId: string) => boolean;
     issueCode: (
         loginBuffer: string,
@@ -96,6 +96,8 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
     const loginBufferRejections = new Map<string, number>();
     // 扫码绑定在回调前就覆盖了旧凭据。保留上次失效状态，重启时从已有阻断标记恢复。
     const awaitingRebind = new Set<string>();
+    // 一个掉线周期可跨多次退避、换码和进程启动，首个在线状态或最终失败才结算。
+    const outages = new Map<string, { since: number; reason: string; name: string; attempts: number }>();
     const preflightGovernor = createPreflightGovernor(now);
     let shutdownRequested = false;
     let shutdownEpoch = 0;
@@ -188,7 +190,8 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         }
     }
 
-    function clearRelogin(accountId: string): void {
+    function clearRelogin(accountId: string, keepOutage = false): void {
+        if (!keepOutage) outages.delete(keyOf(accountId));
         scheduler.clear(reloginTaskName(accountId));
         pending.delete(keyOf(accountId));
         loginBufferRejections.delete(keyOf(accountId));
@@ -224,6 +227,10 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         const content = restored
             ? '已保存新的微信授权，启动时可重新获取登录凭据。账号在线状态请以面板为准。'
             : '请在农场助手中为该账号重新扫码授权。即使当前仍在线，断线或重启后也可能无法自动登录。';
+        await sendOfflineEvent(accountId, accountName, title, content, '微信授权提醒');
+    }
+
+    async function sendOfflineEvent(accountId: string, accountName: string, title: string, content: string, logLabel: string): Promise<void> {
         try {
             // 当前部署版直接读取标题和正文，上游新版按候选类型过滤通知。
             if (store.getOfflineReminder?.()?.notificationTypes?.offline === false) return;
@@ -232,12 +239,44 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
                 content,
                 accountId,
                 accountName: accountName || accountId,
-                logLabel: '微信授权提醒',
+                logLabel,
                 candidates: [{ type: 'offline', title, content }],
             });
         } catch {
-            safeLog('错误', '微信授权提醒发送失败，请检查下线提醒配置', { accountId });
+            safeLog('错误', `${logLabel}发送失败，请检查下线提醒配置`, { accountId });
         }
+    }
+
+    function finishOutage(key: string, failure?: string): void {
+        const outage = outages.get(key);
+        if (!outage) return;
+        outages.delete(key);
+        const seconds = Math.max(0, Math.floor((now() - outage.since) / 1000));
+        const duration = seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒` : `${seconds} 秒`;
+        const cause = outage.reason === 'heartbeat_timeout' ? '心跳超时'
+            : outage.reason === 'ws_400' ? '登录态失效' : '被踢下线';
+        const title = failure ? '自动重连最终失败' : '自动重连成功';
+        const content = [
+            `掉线原因：${cause}`, `离线时长：${duration}`, `本轮尝试：${outage.attempts} 次`,
+            failure ? `已停止重试。${failure}` : '游戏已重新登录，账号已恢复在线。',
+        ].join('\n');
+        const extra = { reason: outage.reason, attempts: outage.attempts, offlineSeconds: seconds };
+        safeAccountLog(failure ? 'auto_relogin_exhausted' : 'auto_relogin_success', content, key, outage.name, extra);
+        safeLog('系统', `账号 ${outage.name} ${title}`, { ...extra, accountId: key, accountName: outage.name });
+        void sendOfflineEvent(key, outage.name, title, content, '自动重连提醒');
+    }
+
+    function launchReloginWorker(key: string, account: any): void {
+        const outage = outages.get(key);
+        const attempt = outage?.attempts;
+        const started = startWorker(account, outage ? (result) => {
+            if (outages.get(key) !== outage || outage.attempts !== attempt) return;
+            if (result === 'online') finishOutage(key);
+            else if (result === 'deleted') finishOutage(key, '离线超时，账号已触发自动删除。');
+            else finishOutage(key, '账号进程在登录前退出，请检查运行日志。');
+        } : undefined);
+        if (started === false) throw new Error('账号启动被拒绝');
+        clearRelogin(key, true);
     }
 
     function blockCredential(accountId: string, accountName = ''): void {
@@ -251,7 +290,8 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         safeAccountLog('wx_credential_blocked', '微信授权已明确失效，请重新扫码后再启用自动连回', key, accountName);
         if (!awaitingRebind.has(key)) {
             awaitingRebind.add(key);
-            void remindAuthorization(key, accountName, false);
+            if (outages.has(key)) finishOutage(key, '微信授权已失效，请在面板重新扫码。');
+            else void remindAuthorization(key, accountName, false);
         }
     }
 
@@ -689,13 +729,10 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
             if (mode === 'relogin') {
                 if (typeof isAccountRunning === 'function' && isAccountRunning(key)) return failed;
                 if (!stillCurrent()) return failed;
-                const started = startWorker(persisted);
-                if (started === false) throw new Error('账号启动被拒绝');
+                launchReloginWorker(key, persisted);
                 if (recovery) recovery.failures = 0;
                 keepaliveFailures.delete(key);
-                clearRelogin(key);
-                safeAccountLog('auto_relogin', `自动换取新 Code 并重新连接成功: ${account.name}`, key, account.name, { reason, provider: 'appstore2' });
-                safeLog('系统', `账号 ${account.name} 已自动连回`, { accountId: key, accountName: account.name, reason, provider: 'appstore2' });
+                safeAccountLog('auto_relogin', `已自动换取新 Code，等待游戏登录：${account.name}`, key, account.name, { reason, provider: 'appstore2' });
                 return { ok: true, account: persisted, started: true };
             }
             safeAccountLog('startup_code_refresh', `启动前已自动换取新 Code: ${account.name}`, key, account.name, { provider: 'appstore2' });
@@ -767,7 +804,11 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
             });
             return failed;
         }
-        if (recovery) recovery.attempts += 1;
+        if (recovery) {
+            recovery.attempts += 1;
+            const outage = outages.get(key);
+            if (outage) outage.attempts += 1;
+        }
         if (isAppstore2Record(record)) {
             return runAppstore2CodeRefresh(
                 account,
@@ -814,13 +855,10 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
             if (mode === 'relogin') {
                 if (typeof isAccountRunning === 'function' && isAccountRunning(key)) return failed;
                 if (!stillCurrent()) return failed;
-                const started = startWorker(persisted);
-                if (started === false) throw new Error('账号启动被拒绝');
+                launchReloginWorker(key, persisted);
                 if (recovery) recovery.failures = 0;
                 keepaliveFailures.delete(key);
-                clearRelogin(key);
-                safeAccountLog('auto_relogin', `自动换取新 Code 并重新连接成功: ${account.name}`, key, account.name, { reason });
-                safeLog('系统', `账号 ${account.name} 已自动连回`, { accountId: key, accountName: account.name, reason });
+                safeAccountLog('auto_relogin', `已自动换取新 Code，等待游戏登录：${account.name}`, key, account.name, { reason });
                 return { ok: true, account: persisted, started: true };
             }
             safeAccountLog('startup_code_refresh', `启动前已自动换取新 Code: ${account.name}`, key, account.name);
@@ -887,21 +925,33 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
     function scheduleKickoutRelogin(accountId: string, reason: string, details: any = {}): boolean {
         const key = keyOf(accountId);
         const cfg = getConfig();
-        if (!cfg.enabled) return false;
+        if (!cfg.enabled || shutdownRequested) return false;
         const account = findAccount(key);
-        if (!account || !isWxPlatform(account.platform)) return false;
+        if (!account || !isWxPlatform(account.platform)) {
+            outages.delete(key);
+            return false;
+        }
         let record: any;
-        try { record = credentialStore.get(key); } catch { return false; }
+        try { record = credentialStore.get(key); } catch {
+            finishOutage(key, '无法读取微信凭据，请检查账号配置。');
+            return false;
+        }
         if (!record || !record.loginBuffer) {
+            finishOutage(key, '微信凭据缺失，请重新扫码。');
             safeAccountLog('auto_relogin_unavailable', '该账号没有可复用的微信凭据，请重新扫码一次后再启用自动连回', key, account.name);
             return false;
         }
         // 雷电这类一次性票据没有刷新能力，排程只会反复失败，直接提示重扫。
         if (!getChannel(record.provider).canRefresh || !record.refreshToken) {
+            finishOutage(key, '微信凭据无法续期，请重新扫码。');
             safeAccountLog('auto_relogin_unavailable', '该账号的扫码渠道不支持自动续期，掉线后需要重新扫码', key, account.name, { reason });
             return false;
         }
+        if (!outages.has(key)) {
+            outages.set(key, { since: now(), reason, name: account.name || key, attempts: 0 });
+        }
         if (isBlocked(key)) {
+            finishOutage(key, '微信授权已失效，请在面板重新扫码。');
             safeAccountLog('auto_relogin_blocked', '微信授权已失效，无法自动连回，请在面板重新扫码登录', key, account.name, { reason });
             return false;
         }
@@ -910,6 +960,9 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         if (pending.has(key) && typeof scheduler.has === 'function' && scheduler.has(reloginTaskName(key))) return true;
         const recovery = getRecovery(key);
         if (isReloginBudgetExhausted(cfg, recovery)) {
+            finishOutage(key, cfg.dailyLimit > 0 && recovery.attempts >= cfg.dailyLimit
+                ? '已达每日自动重连上限，请检查账号并手动启动。'
+                : '连续重连失败，请检查网络和账号授权后手动启动。');
             safeAccountLog('auto_relogin_blocked', '自动连回已达每日上限或连续失败熔断，请检查网络或重新扫码', key, account.name, {
                 reason, attempts: recovery.attempts, failures: recovery.failures, dailyLimit: cfg.dailyLimit,
                 provider: String(record.provider || 'appstore'),
@@ -928,15 +981,12 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
             if (!stillCurrent() || !isReloginCurrent(epoch)) return;
             // Worker 未真正停机时不消耗每日预算反复重试，等后续离线事件重新排程。
             if (typeof isAccountRunning === 'function' && isAccountRunning(key)) {
+                outages.delete(key);
                 safeAccountLog('auto_relogin_skipped', '账号仍在运行，已跳过本次自动连回', key, account.name, { reason });
                 return;
             }
-            try {
-                const ok = await refreshAccountCode(key, reason);
-                if (!ok && stillCurrent() && isReloginCurrent(epoch) && !isBlocked(key)) scheduleKickoutRelogin(key, reason, details);
-            } catch {
-                if (stillCurrent() && isReloginCurrent(epoch) && !isBlocked(key)) scheduleKickoutRelogin(key, reason, details);
-            }
+            const ok = await refreshAccountCode(key, reason).catch(() => false);
+            if (!ok && stillCurrent() && isReloginCurrent(epoch)) scheduleKickoutRelogin(key, reason, details);
         });
         // 等待期间只滚动长凭据，不提前申请 Code 或启动 Worker。
         armKeepalive(key, 'normal');
@@ -974,6 +1024,11 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         if (kind === 'ws_400') return scheduleKickoutRelogin(key, 'ws_400', payload);
         if (kind === 'disconnect' && String(payload?.source || '') === 'heartbeat_timeout') {
             return scheduleKickoutRelogin(key, 'heartbeat_timeout', payload);
+        }
+        if (kind === 'disconnect') {
+            finishOutage(key, payload?.source === 'login_timeout'
+                ? '游戏登录超时，请检查网络后手动启动。'
+                : '游戏登录完成前连接已断开，请检查账号和网络。');
         }
         return false;
     }
@@ -1052,6 +1107,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         reloginEpoch += 1;
         for (const id of allTrackedIds()) clearRelogin(id);
         pending.clear();
+        outages.clear();
     }
 
     function rescheduleAll(): number {

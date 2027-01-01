@@ -137,7 +137,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
         return createForkWorker(account);
     }
 
-    function startWorker(account: any): boolean {
+    function startWorker(account: any, onReloginResult?: (result: 'online' | 'exited' | 'deleted') => void): boolean {
         if (!account || !account.id) return false;
         if (workers[account.id]) return false;
 
@@ -155,6 +155,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
 
         workers[account.id] = {
             process: child,
+            onReloginResult,
             status: null,
             logs: [],
             requests: new Map(),
@@ -221,6 +222,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
 
             if (current && current.process === child) {
                 delete workers[account.id];
+                if (!current.stopping && !current.terminalHandled) current.onReloginResult?.('exited');
             }
         });
         return true;
@@ -318,6 +320,9 @@ function createWorkerManager(options: WorkerManagerOptions) {
     function handleWorkerMessage(accountId: string, sourceProcess: any, msg: any): void {
         const worker = workers[accountId];
         if (!worker || worker.process !== sourceProcess) return;
+        // 手动停止或替换重连进程后，迟到的终止消息不能再发起新一轮重连。
+        if (worker.stopping && worker.onReloginResult
+            && ['ws_error', 'account_kicked', 'account_disconnected'].includes(msg.type)) return;
 
         if (msg.type === 'status_sync') {
             worker.status = normalizeStatusForPanel(msg.data, accountId, worker.name);
@@ -359,6 +364,12 @@ function createWorkerManager(options: WorkerManagerOptions) {
 
             const connected = !!(msg.data && msg.data.connection && msg.data.connection.connected);
             if (connected) {
+                // Worker 仅在游戏登录就绪且 WebSocket 开启时报告 connected，旧进程的消息已在入口过滤。
+                if (worker.onReloginResult && !worker.stopping && !worker.terminalHandled) {
+                    const report = worker.onReloginResult;
+                    worker.onReloginResult = undefined;
+                    report('online');
+                }
                 worker.disconnectedSince = 0;
                 worker.autoDeleteTriggered = false;
                 worker.wsError = null;
@@ -369,9 +380,10 @@ function createWorkerManager(options: WorkerManagerOptions) {
                 const autoDeleteMs = getOfflineAutoDeleteMs();
                 if (!worker.autoDeleteTriggered && offlineMs >= autoDeleteMs) {
                     worker.autoDeleteTriggered = true;
+                    worker.onReloginResult?.('deleted');
                     const offlineMin = Math.floor(offlineMs / 60000);
                     log('系统', `账号 ${worker.name} 持续离线 ${offlineMin} 分钟，自动删除账号信息`);
-                    triggerOfflineReminder({
+                    if (!worker.onReloginResult) triggerOfflineReminder({
                         accountId,
                         accountName: worker.name,
                         reason: 'offline_timeout',
@@ -441,7 +453,8 @@ function createWorkerManager(options: WorkerManagerOptions) {
             const reasonCode = Number(msg.reasonCode) || 0;
             const diagnostics = msg.diagnostics || null;
             log('系统', `账号 ${worker.name} 被踢下线，已自动停止账号`, { accountId: String(accountId), accountName: worker.name, reasonCode, diagnostics });
-            triggerOfflineReminder({
+            // 重连中的登录失败由重连服务判断是否还有重试，不重复发送原来的下线提醒。
+            if (!worker.onReloginResult) triggerOfflineReminder({
                 accountId,
                 accountName: worker.name,
                 reason: `kickout:${reason}`,
@@ -474,7 +487,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
                 reason,
                 diagnostics: msg.diagnostics || null,
             });
-            triggerOfflineReminder({
+            if (!worker.onReloginResult) triggerOfflineReminder({
                 accountId,
                 accountName: worker.name,
                 reason: `disconnect:${source}:${phase}:${code}`,

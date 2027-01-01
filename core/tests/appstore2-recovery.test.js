@@ -188,9 +188,9 @@ function createHarness(t, options = {}) {
         now: () => nowRef.value,
         random: () => 0,
         isAccountRunning: () => running,
-        startWorker: account => {
+        startWorker: (account, onResult) => {
             started.push({ ...account });
-            return typeof options.startWorkerImpl === 'function' ? options.startWorkerImpl(account) : true;
+            return typeof options.startWorkerImpl === 'function' ? options.startWorkerImpl(account, onResult) : true;
         },
         issueCode: defaultIssueCode,
         refreshOAuthToken: options.useRealTokenRefresh
@@ -523,6 +523,36 @@ test('应用宝2预检：token 保存失败或凭据缓存未更新都只记失�
         assert.equal(h.credentialStore.get('1').refreshToken, 'rt1');
         assert.equal(h.scheduler.has('wx_keepalive_1'), true);
     }
+});
+
+test('应用宝2心跳掉线：确认游戏在线后才通过已有 Server 酱配置通知，普通启动不通知', async t => {
+    const { createReloginReminderService } = require('../dist/runtime/relogin-reminder');
+    const sent = [];
+    let report;
+    const reminder = createReloginReminderService({
+        store: { getOfflineReminder: () => ({ channel: 'serverchan', token: 'SCTfixture' }) },
+        sendIntervalMs: 0, sendJitterMs: 0,
+        sendPushooMessage: async payload => { sent.push(payload); return { ok: true }; },
+        log() {},
+    });
+    const h = createHarness(t, {
+        sendConfiguredPush: reminder.sendConfiguredPush,
+        startWorkerImpl: (_, onResult) => { report = onResult; return true; },
+    });
+    await h.service.refreshCodeForStartup('1');
+    h.service.onTerminalEvent('1', 'disconnect', { source: 'heartbeat_timeout' });
+    await h.scheduler.run('relogin_1');
+    assert.equal(typeof report, 'function');
+    assert.equal(sent.length, 0);
+    report('online');
+    report('online');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].channel, 'serverchan');
+    assert.equal(sent[0].token, 'SCTfixture');
+    assert.match(sent[0].title, /自动重连成功 应用宝2账号/);
+    assert.match(sent[0].content, /心跳超时/);
+    assert.doesNotMatch(sent[0].content, /new-code|lb1|openid|rt1/);
 });
 
 test('应用宝2掉线重连：沿用 wxKickoutRelogin 延迟与预算，先用 loginBuffer 换 Code，零 OAuth 并启动 Worker', async t => {

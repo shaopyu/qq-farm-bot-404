@@ -403,7 +403,7 @@ onMounted(async () => {
             @test="handleTestOffline"
           />
           <p class="text-xs text-[var(--text-3)]">
-            微信授权失效或重新扫码恢复授权时，将通过下线提醒渠道通知你。
+            微信授权失效或重新扫码恢复授权时，以及掉线后自动重连成功或最终失败时，将通过下线提醒渠道通知你。重试期间不会重复提醒。
           </p>
           <WxKickoutReloginCard
             v-model:config="wxKickoutReloginConfig"

@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { EventEmitter } = require('node:events');
+const { createWorkerManager } = require('../dist/runtime/worker-manager');
 
 const { createWxCredentialStore } = require('../dist/services/wx-login/credential-store');
 const { createWxKickoutRecoveryService } = require('../dist/runtime/wx-kickout-recovery');
@@ -123,14 +125,15 @@ function createHarness(options = {}) {
         : defaultIssueCode;
     const service = createWxKickoutRecoveryService({
         store,
+        sendConfiguredPush: options.sendConfiguredPush,
         credentialStore,
         scheduler,
         now: () => nowRef.value,
         random: () => 0,
         isAccountRunning: () => running,
-        startWorker: account => {
+        startWorker: (account, onResult) => {
             started.push({ ...account });
-            return options.startWorkerImpl ? options.startWorkerImpl(account) : true;
+            return options.startWorkerImpl ? options.startWorkerImpl(account, onResult) : true;
         },
         issueCode,
         refreshLoginBuffer: options.refreshLoginBufferImpl || defaultRefresh,
@@ -156,6 +159,152 @@ function createHarness(options = {}) {
         cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
     };
 }
+
+function createNotificationHarness(t, options = {}) {
+    const workers = {};
+    const children = [];
+    const pushes = [];
+    const offline = [];
+    const manager = createWorkerManager({
+        workers, globalLogs: [], runtimeMode: 'fork', processRef: { env: {} }, workerScriptPath: 'worker.js',
+        fork() {
+            const child = new EventEmitter();
+            child.send = () => {};
+            child.kill = () => {};
+            children.push(child);
+            return child;
+        },
+        log() {}, addAccountLog() {}, addOrUpdateAccount() {}, deleteAccount() {},
+        normalizeStatusForPanel: data => data,
+        buildConfigSnapshotForAccount: () => ({}),
+        getOfflineAutoDeleteMs: () => Infinity,
+        triggerOfflineReminder: msg => offline.push(msg),
+        onTerminalEvent: (...args) => h.service.onTerminalEvent(...args),
+    });
+    const h = createHarness({
+        startWorkerImpl: manager.startWorker,
+        sendConfiguredPush: payload => pushes.push(payload),
+        ...options,
+    });
+    t.after(h.cleanup);
+    const status = (child, connected) => child.emit('message', { type: 'status_sync', data: { connection: { connected } } });
+    return { ...h, manager, children, pushes, offline, status, retry: () => h.scheduler.run('relogin_1') };
+}
+
+test('心跳掉线后仅在游戏登录成功时推送一次，忽略旧进程、启动和重复状态', async t => {
+    const h = createNotificationHarness(t);
+    h.manager.startWorker(h.accounts[0]);
+    const original = h.children[0];
+    h.status(original, true);
+    original.emit('message', { type: 'account_disconnected', source: 'heartbeat_timeout' });
+    original.emit('exit', 0);
+    assert.equal(h.offline.length, 1);
+    h.nowRef.value += 5 * MINUTE;
+    await h.retry();
+    h.status(original, true);
+    h.status(h.children[1], false);
+    assert.equal(h.pushes.length, 0);
+    h.nowRef.value += 4000;
+    h.status(h.children[1], true);
+    h.status(h.children[1], true);
+    assert.equal(h.pushes.length, 1);
+    assert.equal(h.pushes[0].title, '自动重连成功');
+    assert.equal(h.pushes[0].accountName, '微信一号');
+    assert.equal(h.pushes[0].candidates[0].type, 'offline');
+    assert.match(h.pushes[0].content, /心跳超时[\s\S]*5 分 4 秒[\s\S]*1 次/);
+    h.children[1].emit('message', { type: 'account_kicked' });
+    h.children[1].emit('exit', 0);
+    assert.equal(h.offline.length, 2);
+    await h.retry();
+    h.status(h.children[2], true);
+    assert.equal(h.pushes.length, 2);
+    assert.match(h.pushes[1].content, /被踢下线/);
+});
+
+test('重连登录被拒保留原始掉线原因，不重复报下线，下一次登录成功才通知', async t => {
+    const h = createNotificationHarness(t);
+    h.service.onTerminalEvent('1', 'kickout');
+    await h.retry();
+    h.children[0].emit('message', { type: 'account_disconnected', source: 'ws_error', code: 400 });
+    h.status(h.children[0], true);
+    h.children[0].emit('exit', 0);
+    assert.equal(h.offline.length, 0);
+    assert.equal(h.pushes.length, 0);
+    await h.retry();
+    h.status(h.children[1], true);
+    assert.equal(h.pushes.length, 1);
+    assert.match(h.pushes[0].content, /被踢下线[\s\S]*2 次/);
+});
+
+test('自动重连只在每日上限、连续失败或授权失效时发一次最终失败通知', async t => {
+    for (const [limit, count, expected] of [[2, 2, /每日/], [0, 3, /连续/], [5, 1, /授权已失效/]]) {
+        const h = createNotificationHarness(t, {
+            settings: { dailyLimit: limit },
+            issueCodeImpl: async () => {
+                throw new Error(limit === 5 ? 'ManualAuth rejected: code=-101 credential response rejected' : 'timeout secret-value');
+            },
+        });
+        h.service.onTerminalEvent('1', 'ws_400');
+        for (let i = 0; i < count; i++) {
+            assert.equal(h.pushes.length, 0);
+            assert.equal(await h.retry(), true);
+        }
+        assert.equal(await h.retry(), false);
+        assert.equal(h.pushes.length, 1);
+        assert.equal(h.pushes[0].title, '自动重连最终失败');
+        assert.match(h.pushes[0].content, expected);
+        assert.doesNotMatch(JSON.stringify(h.pushes), /secret-value|lb1|rt1|ManualAuth|old-code/);
+    }
+});
+
+test('登录前进程退出或登录超时均只推送最终失败，普通登录退出无重连通知', async t => {
+    for (const timeout of [false, true]) {
+        const h = createNotificationHarness(t);
+        h.service.onTerminalEvent('1', 'kickout');
+        await h.retry();
+        const child = h.children[0];
+        if (timeout) child.emit('message', { type: 'account_disconnected', source: 'login_timeout' });
+        child.emit('exit', 1);
+        h.status(child, true);
+        assert.equal(h.pushes.length, 1);
+        assert.equal(h.pushes[0].title, '自动重连最终失败');
+        assert.match(h.pushes[0].content, timeout ? /登录超时/ : /进程在登录前退出/);
+        h.manager.startWorker(h.accounts[0]);
+        h.children[1].emit('exit', 1);
+        assert.equal(h.pushes.length, 1);
+    }
+});
+
+test('已停止的重连进程迟到的断开消息和在线状态均不能重新排程或触发通知', async t => {
+    const h = createNotificationHarness(t);
+    h.service.onTerminalEvent('1', 'kickout');
+    await h.retry();
+    h.service.onManualStop('1');
+    h.manager.stopWorker('1');
+    h.children[0].emit('message', { type: 'ws_error', code: 400 });
+    h.status(h.children[0], true);
+    h.children[0].emit('exit', 0);
+    assert.equal(await h.retry(), false);
+    assert.equal(h.pushes.length, 0);
+});
+
+test('手动介入、关闭自动重连或下线提醒、退出服务后不误报', async t => {
+    for (const action of ['onManualStop', 'onManualStart', 'forgetAccount', 'shutdown', 'disable', 'mute']) {
+        const h = createNotificationHarness(t);
+        h.service.onTerminalEvent('1', 'kickout');
+        await h.retry();
+        if (action === 'disable') {
+            h.settings.wxKickoutRelogin.enabled = false;
+            h.service.rescheduleAll();
+        } else if (action === 'mute') {
+            h.store.getOfflineReminder = () => ({ notificationTypes: { offline: false } });
+        } else {
+            h.service[action]('1');
+        }
+        h.status(h.children[0], true);
+        assert.equal(h.pushes.length, 0, action);
+    }
+});
 
 /** 生产日志里的形态：中文展示文案 + 渠道错误保留的结构化 stage/code。 */
 function localizedLoginBufferRejection(checkpoint) {
