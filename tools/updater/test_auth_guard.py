@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 from pathlib import Path
 import runpy
 import tempfile
@@ -41,6 +43,16 @@ class GuardTest(unittest.TestCase):
         self.write("wx-credentials", {"1": self.good})
         self.assertFalse(check(self.data, 1000))
 
+    def test_requires_this_renewal(self):
+        for observed, success in [(900, 990), (990, 900), (1200, 990), (990, 990)]:
+            self.write("wx-credentials", {"1": dict(self.good, observedAt=observed, lastSuccessAt=success)})
+            self.assertEqual(not check(self.data, 1000, renewed_since=950), observed == success == 990)
+        self.write("wx-credentials", {"1": dict(self.good, expiresAt=100)})
+        self.assertFalse(check(self.data, 1000, prepare=True))
+        self.assertTrue(check(self.data, 1000, renewed_since=950))
+        self.write("wx-credentials", {"1": dict(self.good, blocked=True)})
+        self.assertTrue(check(self.data, 1000, prepare=True))
+
     def test_missing_and_malformed(self):
         with patch.dict("os.environ", DATA_DIR=str(self.data)), patch("builtins.print") as message:
             for value in (None, "", "not-json", '{"accounts": []}'):
@@ -58,6 +70,42 @@ class GuardTest(unittest.TestCase):
         for bad in ("", "https://example.invalid", "sctp42/other"):
             self.assertIsNone(build("serverchan", bad, "a", "b"))
         self.assertEqual(build("bark", "fixture", "a", "b").host, "api.day.app")
+
+    @unittest.skipUnless(os.name == "posix", "宿主机使用 Bash")
+    def test_host_gate(self):
+        (self.data / "state").mkdir()
+        script = r'''
+set -eu
+source "$1"
+deployed=fixture
+status() { echo "$1 $2"; }
+panel() {
+  if [[ "$1" == notify ]]; then echo notified; return 0; fi
+  if [[ "$2" == --renewed-since && "$mode" == stale ]]; then return 1; fi
+  return 0
+}
+timeout() {
+  case "$mode" in
+    timeout) return 124 ;;
+    failure) echo ok; return 1 ;;
+    blocked) echo blocked; return 1 ;;
+    stale|success) echo ok ;;
+    *) echo unknown ;;
+  esac
+}
+renew_before_update
+echo stop
+'''
+        for mode, sent in [("timeout", True), ("timeout", False), ("failure", False),
+                           ("unknown", False), ("blocked", True), ("stale", True),
+                           ("success", False), ("timeout", True)]:
+            result = subprocess.run(["bash", "-c", script, "_", str(HERE.resolve() / "renew-before-update.sh")],
+                                    cwd=self.data, env={**os.environ, "mode": mode}, capture_output=True,
+                                    check=True, text=True)
+            lines = result.stdout.splitlines()
+            self.assertEqual("stop" in lines, mode == "success")
+            self.assertEqual("failed auth_guard" in lines, mode != "success")
+            self.assertEqual("notified" in lines, sent)
 
     def test_send_and_opt_out(self):
         path = self.data / "store.json"

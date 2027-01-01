@@ -279,7 +279,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         clearRelogin(key, true);
     }
 
-    function blockCredential(accountId: string, accountName = ''): void {
+    function blockCredential(accountId: string, accountName = '', updaterWillNotify = false): void {
         const key = keyOf(accountId);
         try { credentialStore.markBlocked(key); } catch {}
         scheduler.clear(reloginTaskName(key));
@@ -291,7 +291,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         if (!awaitingRebind.has(key)) {
             awaitingRebind.add(key);
             if (outages.has(key)) finishOutage(key, '微信授权已失效，请在面板重新扫码。');
-            else void remindAuthorization(key, accountName, false);
+            else if (!updaterWillNotify) void remindAuthorization(key, accountName, false);
         }
     }
 
@@ -325,17 +325,21 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
     }
 
     /** 只刷新长凭据，不申请游戏 Code、不启动 Worker。 */
-    async function refreshCredentialRecord(accountId: string, expectedGeneration: number, stillCurrent: () => boolean): Promise<any> {
+    async function refreshCredentialRecord(accountId: string, expectedGeneration: number, stillCurrent: () => boolean, forUpdate = false): Promise<any> {
         return withCredentialLock(accountId, async () => {
             const key = keyOf(accountId);
+            if (forUpdate && !stillCurrent()) return null;
             const original = credentialStore.get(key);
             if (!original || !original.loginBuffer || !original.refreshToken) {
                 throw new Error('缺少微信刷新凭证（refreshtoken），请重新扫码登录');
             }
-            const strictPersistence = String(original.provider || '') === 'appstore2';
+            const strictPersistence = forUpdate || String(original.provider || '') === 'appstore2';
             let lastFingerprint = String(original.fingerprint || '');
             const persistCheckpoint = (checkpoint: any): void => {
                 const current = credentialStore.get(key);
+                if (forUpdate && (checkpoint?.openid !== original.openid || !checkpoint.refreshToken || isBlocked(key))) {
+                    throw new Error('更新前续期账号或凭据状态异常');
+                }
                 if (!current || String(current.fingerprint || '') !== lastFingerprint) {
                     if (strictPersistence) throw new Error('微信续期凭据在刷新期间已变化，已放弃写入');
                     return;
@@ -363,6 +367,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
             try {
                 result = await refreshLoginBuffer(original, {
                     now: () => now(),
+                    ...(forUpdate ? { timeoutMs: 12_000 } : {}),
                     shouldContinue: stillCurrent,
                     onCredentialsRefreshed: async (checkpoint: any) => { persistCheckpoint(checkpoint); },
                 });
@@ -371,6 +376,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
                 throw error;
             }
             if (!stillCurrent()) return null;
+            if (forUpdate && (!result?.loginBuffer || !result.accessToken || !result.expiresAt)) return null;
             persistCheckpoint(result);
             const latest = credentialStore.get(key);
             if (
@@ -384,6 +390,59 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
             }
             return latest;
         });
+    }
+
+    // 更新器只在镜像就绪后请求一次。等待中、凭据轮换中及手动操作中的账号不能被重启。
+    async function renewForUpdate(): Promise<'ok' | 'blocked' | 'busy' | 'failed'> {
+        const targets = () => store.getAccounts().accounts
+            .filter((a: any) => a.autoStart === true && isWxPlatform(a.platform))
+            .map((a: any) => keyOf(a.id)).sort() as string[];
+        const ids = targets();
+        const epoch = shutdownEpoch;
+        const busy = (id: string) => shutdownRequested || shutdownEpoch !== epoch || outages.has(id)
+            || pending.has(id) || codeRefreshInFlight.has(id) || credentialLocks.has(id);
+        const plans = ids.map(id => ({ id, generation: generation(id), record: credentialStore.get(id) }));
+        for (const { id, record } of plans) {
+            if (!id || !record?.refreshToken || !record.loginBuffer || !getChannel(record.provider).canRefresh || isBlocked(id)) return 'blocked';
+            if (busy(id) || !preflightGovernor.canAttempt(id, now())) return 'busy';
+        }
+        const verified = new Map<string, string>();
+        for (const { id, generation: expected, record } of plans) {
+            const current = () => !shutdownRequested && shutdownEpoch === epoch && isCurrent(id, expected)
+                && !isBlocked(id) && !codeRefreshInFlight.has(id) && !outages.has(id)
+                && findAccount(id)?.autoStart === true;
+            if (busy(id) || !current() || credentialStore.get(id)?.fingerprint !== record.fingerprint) return 'busy';
+            const started = now();
+            preflightGovernor.recordAttempt(id, started);
+            try {
+                const result = await refreshCredentialRecord(id, expected, current, true);
+                if (!current() || !result || result.observedAt < started || result.expiresAt <= now() + 180_000) return 'failed';
+                const saved = credentialStore.update(id, { lastSuccessAt: now() });
+                if (!saved || saved.fingerprint !== result.fingerprint) return 'failed';
+                verified.set(id, saved.fingerprint);
+                preflightGovernor.recordSuccess(id, now());
+                keepaliveFailures.delete(id);
+                armKeepalive(id, 'normal');
+            } catch (error) {
+                if (!current()) return 'busy';
+                const definitive = isAppstore2Record(record)
+                    ? classifyProtocolError(error).definitive
+                    : isDefinitiveWxCredentialError(error);
+                preflightGovernor.recordFailure(id, error, now(), credentialRemainingMs(record, now()));
+                if (definitive && credentialStore.get(id)?.fingerprint === record.fingerprint) {
+                    blockCredential(id, findAccount(id)?.name, true);
+                    return 'blocked';
+                }
+                return 'failed';
+            }
+        }
+        if (JSON.stringify(ids) !== JSON.stringify(targets())) return 'busy';
+        for (const { id, generation: expected } of plans) {
+            const saved = credentialStore.get(id);
+            if (busy(id) || !isCurrent(id, expected) || isBlocked(id) || !saved
+                || saved.fingerprint !== verified.get(id) || saved.expiresAt <= now() + 180_000) return 'busy';
+        }
+        return 'ok';
     }
 
     /**
@@ -1167,6 +1226,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
     }
 
     return {
+        renewForUpdate,
         canAutoRelogin,
         onTerminalEvent,
         scheduleKickoutRelogin,

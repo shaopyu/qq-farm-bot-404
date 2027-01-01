@@ -11,6 +11,7 @@ const { createRuntimeState } = require('./runtime-state');
 const { createSceneLogStore } = require('./scene-log-store');
 const { createWorkerManager } = require('./worker-manager');
 const { createWxKickoutRecoveryService } = require('./wx-kickout-recovery');
+const { startContainerRenewal } = require('./update-renewal');
 const { createAccountStartupService } = require('./account-startup');
 const { WxLoginService } = require('../services/wx-login/service');
 const { getNativeWxLoginCode } = require('../services/wx-login/native-protocol');
@@ -77,6 +78,7 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
 
     const wxLogin = new WxLoginService();
     let wxRecovery: any = null;
+    let renewalServer: import('node:net').Server | undefined;
 
     const { startWorker, stopWorker, restartWorker, callWorkerApi } = createWorkerManager({
         fork,
@@ -241,6 +243,9 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
         if (shouldAutoStartAccounts) {
             await startAllAccounts();
         }
+        if (shouldStartAdminServer && shouldAutoStartAccounts && !renewalServer) {
+            renewalServer = startContainerRenewal(() => wxRecovery.renewForUpdate());
+        }
     }
 
     function stopAllAccounts(): void {
@@ -251,6 +256,8 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
 
     /** 停服清理：撤销预检/连回定时器并停止 Worker，避免遗留句柄拖住退出。 */
     function shutdown(): void {
+        renewalServer?.close();
+        renewalServer = undefined;
         if (wxRecovery) wxRecovery.shutdown();
         stopAllAccounts();
     }

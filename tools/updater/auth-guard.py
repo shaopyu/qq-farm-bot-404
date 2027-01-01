@@ -2,11 +2,12 @@
 """Offline preflight for the host updater. Emit only fixed messages, never account data."""
 import json
 import os
+import sys
 from pathlib import Path
 import time
 
 
-def check(data, now_ms):
+def check(data, now_ms, *, prepare=False, renewed_since=None):
     accounts = json.loads((data / "accounts.json").read_text(encoding="utf-8"))["accounts"]
     if not isinstance(accounts, list):
         raise ValueError()
@@ -30,7 +31,14 @@ def check(data, now_ms):
             return "微信授权信息不完整，请重新扫码"
         if record.get("provider") not in ("appstore", "appstore2", "gameassist", "qbbrowser", "pcmgr"):
             return "微信登录渠道无法确认可自动续期，请检查账号"
-        # 给重启、健康检查和启动前重新换码留出余量，临近到期先等现有进程续期。
+        # 下载前只做静态检查。临近过期时仍允许主进程尝试续期。
+        if prepare:
+            continue
+        if renewed_since is not None:
+            for field in ("observedAt", "lastSuccessAt"):
+                ts = record.get(field)
+                if type(ts) is not int or not renewed_since <= ts <= now_ms:
+                    return "本轮微信续期结果未写入，请检查账号状态"
         expires = record.get("expiresAt")
         if not isinstance(expires, int) or expires <= now_ms + 180_000:
             return "微信授权已过期或即将到期，请等待续期或重新扫码"
@@ -39,7 +47,14 @@ def check(data, now_ms):
 
 def main():
     try:
-        reason = check(Path(os.environ.get("DATA_DIR", ".")), int(time.time() * 1000))
+        args = sys.argv[1:]
+        since = None
+        if args and args != ["--prepare"]:
+            if len(args) != 2 or args[0] != "--renewed-since" or int(args[1]) <= 0:
+                raise ValueError()
+            since = int(args[1])
+        reason = check(Path(os.environ.get("DATA_DIR", ".")), int(time.time() * 1000),
+                       prepare=args == ["--prepare"], renewed_since=since)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         reason = "无法核实账号或微信授权状态，请检查数据文件"
     if reason:

@@ -220,6 +220,87 @@ function createHarness(t, options = {}) {
     };
 }
 
+test('更新前主动续期不依赖到期窗口，保存新凭据且不登录、不重启、不消耗重连次数', async t => {
+    const h = createHarness(t, { running: true });
+    h.accounts.push({ id: '2', platform: 'qq', autoStart: true }, { id: '3', platform: 'wx', autoStart: false });
+    assert.equal(await h.service.renewForUpdate(), 'ok');
+    assert.equal(h.bufferRefreshes.length, 1);
+    assert.equal(h.started.length, 0);
+    assert.equal(h.issued.length, 0);
+    assert.equal(h.service.getStatus('1').attempts, 0);
+    const saved = createWxCredentialStore({ filePath: h.credentialStore.filePath }).get('1');
+    assert.equal(saved.loginBuffer, 'lb2');
+    assert.equal(saved.refreshToken, 'rt-buffer');
+    assert.equal(saved.lastSuccessAt, NOW);
+    assert.equal(await h.service.renewForUpdate(), 'busy');
+    assert.equal(h.bufferRefreshes.length, 1);
+});
+
+test('更新前明确拒绝和网络波动均暂缓，仅拒绝阻断凭据，通知由更新器去重', async t => {
+    for (const definitive of [true, false]) {
+        const pushes = [];
+        const h = createHarness(t, {
+            running: true,
+            refreshLoginBufferImpl: async () => { throw new Error(definitive ? 'code=-109' : 'timeout'); },
+            sendConfiguredPush: payload => pushes.push(payload),
+        });
+        assert.equal(await h.service.renewForUpdate(), definitive ? 'blocked' : 'failed');
+        assert.equal(h.credentialStore.isBlocked('1'), definitive);
+        assert.equal(await h.service.renewForUpdate(), definitive ? 'blocked' : 'busy');
+        assert.equal(h.bufferRefreshes.length, 1);
+        assert.equal(h.started.length, 0);
+        assert.equal(h.issued.length, 0);
+        assert.equal(pushes.length, 0);
+    }
+});
+
+test('更新前令牌轮换后换票失败仍保留检查点，不允许更新', async t => {
+    const h = createHarness(t, {
+        refreshLoginBufferImpl: async ({ credential, refreshOptions }) => {
+            await refreshOptions.onCredentialsRefreshed({ ...credential, observedAt: NOW, refreshToken: 'checkpoint' });
+            throw new Error('login_buffer failed');
+        },
+    });
+    assert.equal(await h.service.renewForUpdate(), 'failed');
+    assert.equal(h.credentialStore.get('1').refreshToken, 'checkpoint');
+    assert.equal(h.credentialStore.get('1').loginBuffer, 'lb1');
+});
+
+test('更新前拒绝重连中、重复续期和换号的任务，旧响应不覆盖新凭据', async t => {
+    const pending = createHarness(t);
+    pending.service.onTerminalEvent('1', 'kickout');
+    assert.equal(await pending.service.renewForUpdate(), 'busy');
+    let release;
+    const h = createHarness(t, {
+        refreshLoginBufferImpl: ({ credential }) => new Promise(resolve => {
+            release = () => resolve({ ...credential, observedAt: NOW, refreshToken: 'obsolete' });
+        }),
+    });
+    const running = h.service.renewForUpdate();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(await h.service.renewForUpdate(), 'busy');
+    h.credentialStore.set('1', makeCredential({ refreshToken: 'rebound' }));
+    h.service.bindCredential('1');
+    release();
+    assert.notEqual(await running, 'ok');
+    assert.equal(h.credentialStore.get('1').refreshToken, 'rebound');
+});
+
+test('更新验证覆盖所有自动启动微信账号，拒绝缺失、过期和保存异常', async t => {
+    const h = createHarness(t);
+    h.accounts.push({ id: '2', platform: 'wechat', autoStart: true });
+    assert.equal(await h.service.renewForUpdate(), 'blocked');
+    assert.equal(h.bufferRefreshes.length, 0);
+    h.credentialStore.set('2', makeCredential({ openid: 'openid-2' }));
+    assert.equal(await h.service.renewForUpdate(), 'ok');
+    assert.equal(h.bufferRefreshes.length, 2);
+    const stale = createHarness(t, { refreshLoginBufferImpl: async ({ credential }) => credential });
+    assert.equal(await stale.service.renewForUpdate(), 'failed');
+    const broken = createHarness(t);
+    broken.credentialStore.update = () => { throw new Error('write failed'); };
+    assert.equal(await broken.service.renewForUpdate(), 'failed');
+});
+
 test('应用宝2预检：每账号每分钟检查，剩余 5 分钟才只滚 token，不换 buffer/不取 Code/不重启', async t => {
     const h = createHarness(t, { running: true, expiresAt: NOW + 6 * MINUTE });
     assert.equal(h.service.rescheduleAll(), 1);
