@@ -132,6 +132,16 @@ const GROUPS: SwitchGroup[] = [
     ],
   },
   {
+    id: 'restaurant-facility',
+    title: '基础设施升级',
+    subtitle: '餐厅等级与美食金币足够时，自动将桌椅与灶台从 1 级升至 5 级，加快用餐与做菜；不改动装修布局、不买摆件/地毯/皮肤，仅用美食金币、不花钻石',
+    icon: 'i-carbon-paint-brush',
+    tone: 'amber',
+    items: [
+      ['restaurant_auto_upgrade_facilities', '自动升级桌椅与灶台等级（等级与美食金币足够时自动将桌椅/灶台从 1 级升至 5 级，加快用餐与做菜；不改动装修布局、不买摆件/地毯/皮肤，仅用美食金币）'],
+    ],
+  },
+  {
     id: 'restaurant-study',
     title: '偷师学习',
     subtitle: '默认每 30 分钟最多尝试一次派遣；开启极速偷师后学完准点续偷。学费和访问名单在「巡查与清洁」中设置。',

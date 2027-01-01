@@ -95,7 +95,7 @@ systemctl enable --now qq-farm-bot-update.timer \
 
 ### 尚未升级 `notify.py` 的旧版更新器
 
-默认复用面板「设置 → 下线提醒」里已经配置好的 Bark token（从 `store.json` 读取，不需要额外保存密钥）；未配置 Bark 时静默跳过。`update-check.sh --test-notify` 和 `update-apply.sh --test-notify` 可以手动测试通知链路。
+默认复用面板「设置 → 推送提醒」里已经配置好的 Bark token（从 `store.json` 读取，不需要额外保存密钥）；未配置 Bark 时静默跳过。`update-check.sh --test-notify` 和 `update-apply.sh --test-notify` 可以手动测试通知链路。
 
 ## 自动更新
 
