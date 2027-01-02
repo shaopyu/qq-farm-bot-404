@@ -244,7 +244,7 @@ test('更新前明确拒绝和网络波动均暂缓，仅拒绝阻断凭据，�
             refreshLoginBufferImpl: async () => { throw new Error(definitive ? 'code=-109' : 'timeout'); },
             sendConfiguredPush: payload => pushes.push(payload),
         });
-        assert.equal(await h.service.renewForUpdate(), definitive ? 'blocked' : 'failed');
+        assert.equal(await h.service.renewForUpdate(), definitive ? 'revoked' : 'failed');
         assert.equal(h.credentialStore.isBlocked('1'), definitive);
         assert.equal(await h.service.renewForUpdate(), definitive ? 'blocked' : 'busy');
         assert.equal(h.bufferRefreshes.length, 1);
@@ -894,7 +894,7 @@ test('应用宝2同账号并发换码共享 singleflight：只签发一次 Code�
     assert.equal(h.bufferRefreshes.length, 0);
 });
 
-test('应用宝2生命周期：手动停止退出预检、手动启动恢复、绑定重置、删除与停服清理且只有一组句柄', async t => {
+test('应用宝2生命周期：暂停保留令牌续期但不取票、不启动游戏，删除与停服清理句柄', async t => {
     const h = createHarness(t, { running: false, autoStart: true, expiresAt: NOW + MINUTE });
     assert.equal(h.service.rescheduleAll(), 1);
     assert.equal(h.scheduler.has('wx_keepalive_1'), true);
@@ -906,9 +906,12 @@ test('应用宝2生命周期：手动停止退出预检、手动启动恢复、�
 
     h.accounts[0].autoStart = false;
     h.service.onManualStop('1');
-    assert.equal(h.scheduler.has('wx_keepalive_1'), false);
-    assert.equal(h.tokenRefreshes.length, 0);
-    assert.equal(await h.scheduler.run('wx_keepalive_1'), false);
+    assert.equal(h.scheduler.has('wx_keepalive_1'), true);
+    assert.equal(await h.scheduler.run('wx_keepalive_1'), true);
+    assert.equal(h.tokenRefreshes.length, 1);
+    assert.equal(h.bufferRefreshes.length, 0);
+    assert.equal(h.accounts[0].autoStart, false);
+    assert.equal(h.issued.length + h.started.length, 0);
 
     h.setRunning(true);
     h.service.onManualStart('1');
@@ -935,6 +938,61 @@ test('应用宝2生命周期：手动停止退出预检、手动启动恢复、�
     assert.equal(h.scheduler.tasks.size, 0);
     assert.equal(h.credentialStore.get('1'), null);
     assert.equal(h.service.rescheduleAll(), 0);
+});
+
+test('重启后暂停账号继续保活，更新也必须全量验证并保持暂停', async t => {
+    const h = createHarness(t, { autoStart: false, running: false, expiresAt: NOW + MINUTE });
+    assert.equal(h.service.rescheduleAll(), 1);
+    await h.scheduler.run('wx_keepalive_1');
+    assert.equal(h.tokenRefreshes.length, 1);
+    assert.equal(h.bufferRefreshes.length, 0);
+    h.nowRef.value += 2 * MINUTE;
+    assert.equal(await h.service.renewForUpdate(), 'ok');
+    assert.equal(h.bufferRefreshes.length, 1);
+    assert.equal(h.accounts[0].autoStart, false);
+    assert.equal(h.started.length + h.issued.length, 0);
+    h.credentialStore.markBlocked('1');
+    assert.equal(await h.service.renewForUpdate(), 'blocked');
+});
+
+test('暂停账号更新取票被拒会阻止部署，不把 -101 算作 OAuth 续期熔断', async t => {
+    const h = createHarness(t, {
+        autoStart: false, running: false, expiresAt: NOW + MINUTE,
+        refreshLoginBufferImpl: async () => { throw Object.assign(new Error('secret'), { wxStage: 'login_buffer', wxCode: -101 }); },
+    });
+    h.service.rescheduleAll();
+    for (let i = 0; i < 3; i++) {
+        assert.equal(await h.service.renewForUpdate(), 'ticket');
+        h.nowRef.value += MINUTE;
+    }
+    await h.scheduler.run('wx_keepalive_1');
+    assert.equal(h.tokenRefreshes.length, 1);
+    assert.equal(h.credentialStore.isBlocked('1'), false);
+    assert.equal(h.started.length + h.issued.length, 0);
+    assert.doesNotMatch(JSON.stringify(h.logs), /secret/);
+});
+
+test('手动恢复按错误阶段提供 -101 和 -109 提示，不泄漏凭据、不自动拉起', async t => {
+    for (const code of [-101, -109]) {
+        const h = createHarness(t, {
+            autoStart: false,
+            issueCodeImpl: async () => { throw new Error('ManualAuth rejected: code=-101'); },
+            refreshLoginBufferImpl: async ({ refreshOptions }) => {
+                assert.equal(refreshOptions.retryLoginBuffer, true);
+                throw Object.assign(new Error('private-data'), {
+                    wxStage: code === -101 ? 'login_buffer' : 'refresh_token', wxCode: code,
+                });
+            },
+        });
+        await assert.rejects(h.service.refreshCodeForStartup('1'), err => {
+            assert.match(err.message, code === -101 ? /登录票据被拒（-101）/ : /长期授权被拒（-109）/);
+            assert.doesNotMatch(err.message, /private-data/);
+            return true;
+        });
+        assert.equal(h.accounts[0].autoStart, false);
+        assert.equal(h.credentialStore.isBlocked('1'), code === -109);
+        assert.equal(h.started.length, 0);
+    }
 });
 
 test('停服清理：应用宝2预检和连回定时器全部撤销，在途结果不会重新挂定时器', async t => {

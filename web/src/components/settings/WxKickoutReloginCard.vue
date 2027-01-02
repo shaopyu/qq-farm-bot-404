@@ -93,7 +93,7 @@ function extendValidUntil(hours: number) {
       <div class="flex flex-wrap items-center gap-3">
         <BaseSwitch v-model="config.enabled" label="启用" />
         <p class="text-xs text-gray-500 dark:text-gray-400">
-          全局开关，状态按当前账号显示，仅微信账号生效。被踢或登录态失效后按退避重新换取全新 Code，不重放旧 Code；普通网络断线仍保持原策略。
+          自动连回开关对所有微信账号生效。手动暂停后不会自动启动农场，应用宝2仍会维护微信授权。恢复运行时若取票暂时失败，助手会延迟重试。
         </p>
       </div>
 

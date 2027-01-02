@@ -200,7 +200,7 @@ test('应用宝2阶段 5预检/重连契约：只按 provider 分派，旧应用
     assert.match(recovery, /if \(!shouldRefreshAfterCodeFailure\(bufferError, !!String\(record\.refreshToken \|\| ''\)\.trim\(\)\)\)/);
     assert.match(recovery, /const latest = await refreshCredentialRecord\(key, expectedGeneration, stillCurrent\);/);
     assert.match(recovery, /if \(isAppstore2Record\(record\)\) \{[\s\S]{0,300}runAppstore2CodeRefresh\(/);
-    assert.match(recovery, /if \(isAppstore2Record\(record\)\) \{[\s\S]{0,260}scheduler\.clear\(keepaliveTaskName\(key\)\);/);
+    assert.match(recovery, /function onManualStop\([\s\S]{0,250}clearRelogin\(key\);[\s\S]{0,160}armKeepalive\(key, 'normal'\);/);
     assert.match(recovery, /if \(!reloginEnabled && !isAppstore2Record\(record\)\) continue;/);
     assert.match(recovery, /shutdownRequested = true;[\s\S]{0,220}keepaliveTaskName\(id\)/);
     assert.match(recovery, /const delayMs = keepaliveDelayMs\(\{ \.\.\.record, accountId: key \}, mode\);/);

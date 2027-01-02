@@ -31,6 +31,8 @@ export interface WxCredentialRefreshResult extends WxCredentialSnapshot {
 }
 
 export interface WxCredentialRefreshOptions {
+  /** 仅重试已轮换令牌后的取票步骤，不重新刷新 OAuth。 */
+  retryLoginBuffer?: boolean;
   shouldContinue?: () => boolean;
   onCredentialsRefreshed?: (checkpoint: WxCredentialCheckpoint) => Promise<void> | void;
   /** 可选刷新时钟与单次请求超时；默认使用系统时间与渠道默认值。 */

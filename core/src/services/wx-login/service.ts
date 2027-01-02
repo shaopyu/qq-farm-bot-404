@@ -367,6 +367,7 @@ export class WxLoginService {
                 jar: new CookieJar(),
                 state: '',
                 onRotated,
+                retryLoginBuffer: options.retryLoginBuffer,
                 shouldContinue: options.shouldContinue,
                 now: options.now,
                 timeoutMs: options.timeoutMs,

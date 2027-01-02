@@ -34,6 +34,7 @@ export interface ExchangeContext {
 }
 
 export interface RefreshContext extends ExchangeContext {
+    retryLoginBuffer?: boolean;
     /** 凭据轮换后、换 buffer 前必须先落库，避免并发覆盖新 token。 */
     onRotated?: (credential: ChannelCredential) => Promise<void> | void;
     /** 应用宝2在令牌已轮换、换 buffer 前检查任务是否已取消；旧渠道忽略。 */

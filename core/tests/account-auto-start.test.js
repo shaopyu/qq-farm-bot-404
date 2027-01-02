@@ -230,6 +230,17 @@ test('启动前准备失败时明确拒绝，且不写入启动状态', async ()
     assert.deepEqual(manual, []);
 });
 
+test('已阻断的账号拒绝重放旧 Code，用户扫码后可以使用新的 Code', async () => {
+    const startup = createAccountStartupService({
+        store: { getAccounts: () => ({ accounts: [{ id: '1', platform: 'wx', code: 'fixture' }] }) },
+        credentialStore: { describe: () => ({ bound: true, blocked: true, credentialReady: true }) },
+        refreshCodeForStartup: async () => { throw new Error('不应续期'); },
+        startWorker: () => false,
+    });
+    await assert.rejects(startup.prepareAccountForStart('1'), /重新扫码/);
+    assert.equal((await startup.prepareAccountForStart('1', { freshCode: true })).code, 'fixture');
+});
+
 test('未绑定长凭据的微信账号手动启动沿用现有 Code', async () => {
     const accounts = [{ id: '9', name: 'legacy-wx', code: 'manual-code', platform: 'wx', autoStart: false }];
     const logs = [];

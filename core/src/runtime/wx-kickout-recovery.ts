@@ -64,6 +64,7 @@ interface RecoveryDeps {
 
 interface CodeRefreshResult {
     ok: boolean;
+    startupError?: string;
     account: any | null;
     started: boolean;
 }
@@ -367,7 +368,9 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
             try {
                 result = await refreshLoginBuffer(original, {
                     now: () => now(),
-                    ...(forUpdate ? { timeoutMs: 12_000 } : {}),
+                    ...(isAppstore2Record(original)
+                        ? { timeoutMs: 10_000, retryLoginBuffer: true }
+                        : forUpdate ? { timeoutMs: 12_000 } : {}),
                     shouldContinue: stillCurrent,
                     onCredentialsRefreshed: async (checkpoint: any) => { persistCheckpoint(checkpoint); },
                 });
@@ -393,9 +396,14 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
     }
 
     // 更新器只在镜像就绪后请求一次。等待中、凭据轮换中及手动操作中的账号不能被重启。
-    async function renewForUpdate(): Promise<'ok' | 'blocked' | 'busy' | 'failed'> {
+    async function renewForUpdate(): Promise<'ok' | 'blocked' | 'busy' | 'failed' | 'ticket' | 'revoked'> {
         const targets = () => store.getAccounts().accounts
-            .filter((a: any) => a.autoStart === true && isWxPlatform(a.platform))
+            .filter((a: any) => {
+                if (!isWxPlatform(a.platform)) return false;
+                if (a.autoStart === true) return true;
+                const saved = credentialStore.get(keyOf(a.id));
+                return !!saved?.refreshToken && getChannel(saved.provider).canRefresh;
+            })
             .map((a: any) => keyOf(a.id)).sort() as string[];
         const ids = targets();
         const epoch = shutdownEpoch;
@@ -410,7 +418,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         for (const { id, generation: expected, record } of plans) {
             const current = () => !shutdownRequested && shutdownEpoch === epoch && isCurrent(id, expected)
                 && !isBlocked(id) && !codeRefreshInFlight.has(id) && !outages.has(id)
-                && findAccount(id)?.autoStart === true;
+                && isWxPlatform(findAccount(id)?.platform);
             if (busy(id) || !current() || credentialStore.get(id)?.fingerprint !== record.fingerprint) return 'busy';
             const started = now();
             preflightGovernor.recordAttempt(id, started);
@@ -428,10 +436,16 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
                 const definitive = isAppstore2Record(record)
                     ? classifyProtocolError(error).definitive
                     : isDefinitiveWxCredentialError(error);
-                preflightGovernor.recordFailure(id, error, now(), credentialRemainingMs(record, now()));
+                const code = classifyProtocolError(error).code;
+                safeLog('警告', `更新前微信续期未通过，${isLoginBufferStageError(error) ? '换取登录票据' : '授权刷新'}失败${code == null ? '' : `（${code}）`}`, { accountId: id });
+                // 已拿到新令牌后，取票异常只影响本次更新，不能耗尽后台续期预算。
+                if (!isLoginBufferStageError(error)) {
+                    preflightGovernor.recordFailure(id, error, now(), credentialRemainingMs(record, now()));
+                }
+                if (isLoginBufferStageError(error) && code === -101) return 'ticket';
                 if (definitive && credentialStore.get(id)?.fingerprint === record.fingerprint) {
                     blockCredential(id, findAccount(id)?.name, true);
-                    return 'blocked';
+                    return code === -109 ? 'revoked' : 'blocked';
                 }
                 return 'failed';
             }
@@ -478,13 +492,9 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         }
     }
 
-    /**
-     * 新渠道只对正在运行、或有自动启动意图的账号保留预检定时器；
-     * 手动停止与删除后清理，手动启动会显式 force 重新进入。
-     */
+    // 手动暂停只关闭业务和自动启动，绑定的微信账号仍需维护授权。
     function isAppstore2AccountActive(accountId: string): boolean {
-        if (isAccountRunningForRecovery(accountId)) return true;
-        return findAccount(accountId)?.autoStart === true;
+        return isWxPlatform(findAccount(accountId)?.platform);
     }
 
     /** 应用宝2预检任务：只滚 OAuth token，绝不换 loginBuffer、申请 Code 或重启 Worker。 */
@@ -642,7 +652,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
             }
             if (!current || !isAppstore2Record(current) || !current.loginBuffer || !current.refreshToken) return;
             if (!isAppstore2AccountActive(key)) return;
-            if (!isAccountRunningForRecovery(key)) {
+            if (!isAccountRunningForRecovery(key) && findAccount(key)?.autoStart !== false) {
                 armAppstore2Preflight(key);
                 return;
             }
@@ -797,6 +807,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
             safeAccountLog('startup_code_refresh', `启动前已自动换取新 Code: ${account.name}`, key, account.name, { provider: 'appstore2' });
             return { ok: true, account: persisted, started: false };
         } catch (error: any) {
+            if (!stillCurrent()) return failed;
             const info = classifyProtocolError(error);
             const message = sanitizeWxCredentialError(error);
             const escalated = loginBufferRescanRequired(error) || noteLoginBufferRejection(key, error);
@@ -829,6 +840,15 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
                 return failed;
             }
             if (info.definitive || escalated) blockCredential(key, account.name);
+            if (info.code === -101 && isLoginBufferStageError(error)) {
+                failed.startupError = escalated
+                    ? '微信登录票据连续被拒（-101），请为原账号重新扫码。'
+                    : '微信授权已续期，但登录票据被拒（-101）。已重试，请关闭微信中的农场后稍候再试，仍失败请重新扫码。';
+            } else if (info.definitive) {
+                failed.startupError = info.code === -109
+                    ? '微信长期授权被拒（-109），请为原账号重新扫码。'
+                    : '微信授权已失效，请为原账号重新扫码。';
+            }
             safeAccountLog('startup_code_refresh_failed', `启动前自动换 Code 失败: ${message}`, key, account.name, {
                 provider: 'appstore2', kind: info.kind,
             });
@@ -978,6 +998,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
 
     async function refreshCodeForStartup(accountId: string): Promise<any | null> {
         const result = await withCodeRefresh(accountId, 'startup_recovery', 'startup');
+        if (result.startupError) throw new Error(result.startupError);
         return result.ok ? result.account : null;
     }
 
@@ -1124,14 +1145,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         const key = keyOf(accountId);
         bumpGeneration(key);
         clearRelogin(key);
-        let record: any = null;
-        try { record = credentialStore.get(key); } catch {}
-        if (isAppstore2Record(record)) {
-            // 应用宝2只对运行中/自动启动账号预检；手动停止后退出，下次手动启动再 force 进入。
-            scheduler.clear(keepaliveTaskName(key));
-            return;
-        }
-        // 旧应用宝保持原约定：手动停止只取消自动连回排程，长凭据仍需续期。
+        // 手动停止后不拉起 Worker，只重新挂载长凭据保活。
         armKeepalive(key, 'normal');
     }
 

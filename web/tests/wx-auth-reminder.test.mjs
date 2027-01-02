@@ -12,3 +12,10 @@ test('微信授权提醒展示失效和更新暂缓状态，并使用现有推�
     assert.match(read('utils/push-channels.ts'), /path: 'token', label: 'Server 酱 SendKey', type: 'password'/)
     assert.match(read('components/UpdateModal.vue'), /status.step === 'auth_guard'/)
 })
+
+test('暂停说明和启动请求区分授权维护与农场运行，失败时不把账号标记为在线', () => {
+    assert.match(read('components/settings/WxKickoutReloginCard.vue'), /手动暂停后不会自动启动农场/)
+    const store = read('stores/account.ts')
+    assert.match(store, /action === 'start' \? \{ timeout: 90000, skipErrorToast: true \}/)
+    assert.match(store, /if \(data\?\.ok === false\)\s+throw new Error\(data.error[\s\S]*?setLocalAccountRunning\(key/)
+})

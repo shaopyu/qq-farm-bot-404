@@ -6,7 +6,7 @@ import path from 'node:path';
 const directory = '/tmp/qq-farm-updater';
 const socketPath = path.join(directory, 'renew.sock');
 const request = 'renew-before-update-v1';
-const outcomes = ['ok', 'blocked', 'failed', 'busy'];
+const outcomes = ['ok', 'blocked', 'failed', 'busy', 'ticket', 'revoked'];
 
 export function serveRenewal(address: string, renew: () => Promise<string>) {
     let running = false;

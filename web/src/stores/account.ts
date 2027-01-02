@@ -223,7 +223,11 @@ export const useAccountStore = defineStore('account', () => {
     mutationSeqByAccount.set(key, ++requestSeq)
 
     try {
-      await api.post(`/api/accounts/${key}/${action}`)
+      const { data } = await api.post(`/api/accounts/${key}/${action}`, undefined, {
+        ...(action === 'start' ? { timeout: 90000, skipErrorToast: true } : {}),
+      })
+      if (data?.ok === false)
+        throw new Error(data.error || '账号操作失败')
       setLocalAccountRunning(key, action === 'start')
       mutationSeqByAccount.set(key, ++requestSeq)
       await fetchAccounts({ bypassTransitionAccountId: key })

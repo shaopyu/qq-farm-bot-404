@@ -33,11 +33,15 @@ renew_before_update() {
     # The first upgrade from this exact legacy image has no in-process socket.
     if [[ "$deployed" == a0576fe7642131eb48866e3c8fd8297e1cd424d3 ]]; then
         result=$(timeout 95 docker exec -i qq-farm-bot node - <ops/bootstrap-renew.cjs) || rc=$?
+    elif [[ "$deployed" == 23190d172a5877ed0237c7cf1a0fa52b98b742f4 && $(panel auth-guard --paused-bridge) == paused ]]; then
+        result=$(timeout 95 docker exec -i qq-farm-bot node - --paused <ops/bootstrap-renew.cjs) || rc=$?
     else
         result=$(timeout 95 docker exec qq-farm-bot node dist/runtime/update-renewal.js) || rc=$?
     fi
     case "$rc:$result" in
         0:ok) ;;
+        *:ticket) defer_authorization ticket '微信登录票据被拒（-101），请关闭微信中的农场后稍候重试，仍失败请重新扫码' ;;
+        *:revoked) defer_authorization blocked '微信长期授权被拒（-109），请重新扫码' ;;
         *:blocked) defer_authorization blocked '微信授权失效或不可用，请重新扫码' ;;
         *:busy) defer_authorization busy '账号正在重连、续期或等待重试，请稍后查看' ;;
         *) defer_authorization failed '微信主动续期失败或超时，请检查网络和账号授权' ;;

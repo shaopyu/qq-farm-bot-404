@@ -709,14 +709,20 @@ export async function refreshAppstore2Credential(
   }
   let loginBuffer: string;
   try {
-    loginBuffer = await requestAppstore2LoginBufferForRefresh(
-      {
-        openid: rotated.openid,
-        accessToken: rotated.accessToken,
-        refreshToken: rotated.refreshToken,
-      },
-      { now, timeoutMs },
-    );
+    // 只重试取票，复用同一份已落盘的令牌，不重复兑换 OAuth 或申请游戏 Code。
+    const delays = ctx.retryLoginBuffer ? [1500, 3500] : [];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        loginBuffer = await requestAppstore2LoginBufferForRefresh(rotated, { now, timeoutMs });
+        break;
+      } catch (err: any) {
+        const retryable = err?.wxCode === -101 || err?.name === 'AbortError'
+          || /\(HTTP 5\d\d\)|fetch failed|ECONNRESET|ETIMEDOUT/i.test(String(err?.message));
+        if (!retryable || attempt >= delays.length || ctx.shouldContinue?.() === false) throw err;
+        await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+        if (ctx.shouldContinue?.() === false) throw err;
+      }
+    }
   } catch (error: any) {
     const wrapped = error instanceof Error ? error : new Error(String(error));
     if ((wrapped as any).wxStage === undefined) (wrapped as any).wxStage = 'login_buffer';

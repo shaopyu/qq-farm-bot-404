@@ -13,17 +13,20 @@ def check(data, now_ms, *, prepare=False, renewed_since=None):
         raise ValueError()
     records = None
     for account in accounts:
-        if account.get("autoStart") is False:
-            continue
+        paused = account.get("autoStart") is False
         platform = str(account.get("platform", "")).strip().lower()
         if platform == "qq":
             continue
-        if platform not in ("wx", "wechat") or account.get("autoStart") is not True:
+        if platform not in ("wx", "wechat") or type(account.get("autoStart")) is not bool:
             raise ValueError()
         if records is None:
             path = data / "wx-credentials.json"
-            records = json.loads(path.read_text(encoding="utf-8"))["accounts"]
+            records = json.loads(path.read_text(encoding="utf-8"))["accounts"] if path.exists() else {}
         record = records.get(str(account["id"]))
+        if paused and (record is None or record.get("provider") == "ldplayer"):
+            continue
+        if paused and not record.get("refreshToken") and not record.get("blocked"):
+            continue
         if not record or record.get("blocked"):
             return "微信授权缺失或已失效，请重新扫码"
         if not all(isinstance(record.get(k), str) and record[k].strip()
@@ -49,6 +52,17 @@ def main():
     try:
         args = sys.argv[1:]
         since = None
+        if args == ["--paused-bridge"]:
+            # Only the old image needs help renewing one stopped appstore2 account.
+            data = Path(os.environ.get("DATA_DIR", "."))
+            accounts = json.loads((data / "accounts.json").read_text(encoding="utf-8"))["accounts"]
+            if len(accounts) == 1 and accounts[0].get("autoStart") is False and str(accounts[0].get("platform")).lower() in ("wx", "wechat"):
+                path = data / "wx-credentials.json"
+                if path.exists():
+                    record = json.loads(path.read_text(encoding="utf-8"))["accounts"].get(str(accounts[0]["id"]))
+                    if record and record.get("provider") == "appstore2" and record.get("refreshToken"):
+                        print("paused")
+            return 0
         if args and args != ["--prepare"]:
             if len(args) != 2 or args[0] != "--renewed-since" or int(args[1]) <= 0:
                 raise ValueError()

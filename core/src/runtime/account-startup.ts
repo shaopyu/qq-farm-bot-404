@@ -61,8 +61,11 @@ function createAccountStartupService(deps: AccountStartupDeps) {
             status = null;
         }
         // 「没有长凭据」只代表自动连回不可用，不代表账号不能启动。
-        if (!status?.bound || status.blocked || !status.credentialReady) {
-            const reason = status?.blocked ? '微信授权已失效' : '未绑定可复用微信凭据';
+        if (status?.blocked) {
+            throw new Error('微信授权已失效或登录票据连续被拒，请为原账号重新扫码。');
+        }
+        if (!status?.bound || !status.credentialReady) {
+            const reason = '未绑定可复用微信凭据';
             safeAccountLog(
                 'startup_code_refresh_unavailable',
                 `${reason}，沿用现有 Code 尝试启动，恢复自动连回需重新扫码`,

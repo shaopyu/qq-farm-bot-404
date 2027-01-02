@@ -43,6 +43,18 @@ class GuardTest(unittest.TestCase):
         self.write("wx-credentials", {"1": self.good})
         self.assertFalse(check(self.data, 1000))
 
+    def test_paused(self):
+        self.write("accounts", [dict(self.wx, autoStart=False)])
+        self.write("wx-credentials", {"1": self.good})
+        self.assertFalse(check(self.data, 1000, prepare=True))
+        self.assertTrue(check(self.data, 1000, renewed_since=900))
+        self.write("wx-credentials", {"1": dict(self.good, blocked=True)})
+        self.assertTrue(check(self.data, 1000, prepare=True))
+        self.write("wx-credentials", {"1": dict(self.good, observedAt=950, lastSuccessAt=951)})
+        self.assertFalse(check(self.data, 1000, renewed_since=900))
+        self.write("wx-credentials", {"1": dict(self.good, provider="ldplayer", refreshToken="")})
+        self.assertFalse(check(self.data, 1000, renewed_since=900))
+
     def test_requires_this_renewal(self):
         for observed, success in [(900, 990), (990, 900), (1200, 990), (990, 990)]:
             self.write("wx-credentials", {"1": dict(self.good, observedAt=observed, lastSuccessAt=success)})

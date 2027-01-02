@@ -350,6 +350,41 @@ test('应用宝2完整刷新：先通过 onRotated 落盘新 token 检查点，�
     assert.deepEqual(result.providerData, { guid: GUID });
 });
 
+test('恢复登录取票失败后延迟重试，复用同一次 OAuth 结果且有上限', async t => {
+    let tokens = 0;
+    let buffers = 0;
+    let succeed = true;
+    const delays = [];
+    const timer = globalThis.setTimeout;
+    t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+        if (ms !== 1500 && ms !== 3500) return timer(fn, ms, ...args);
+        delays.push(ms);
+        return timer(fn, 0, ...args);
+    });
+    installFetch(t, async ({ url }) => {
+        if (url.href === APPSTORE2_REFRESH_TOKEN_URL) {
+            tokens++;
+            return jsonReply({ code: 0, user_info: { access_token: 'ac2', refresh_token: 'rt2', expires_in: 7200 } });
+        }
+        assert.equal(url.href, APPSTORE2_LOGIN_BUFFER_URL);
+        buffers++;
+        return succeed && buffers === 3
+            ? jsonReply({ code: 0, ext_info: { list_s: { login_buffer: { value: [makeLoginBuffer()] } } } })
+            : jsonReply({ code: -101 });
+    });
+    const service = new WxLoginService();
+    const options = { retryLoginBuffer: true, now: () => NOW };
+    const result = await service.refreshLoginBuffer(makeSnapshot(), options);
+    assert.equal(result.loginBuffer, makeLoginBuffer());
+    assert.deepEqual([tokens, buffers], [1, 3]);
+    assert.deepEqual(delays, [1500, 3500]);
+    succeed = false;
+    await assert.rejects(service.refreshLoginBuffer(makeSnapshot(), options), e => e.wxCode === -101 && e.wxStage === 'login_buffer');
+    assert.deepEqual([tokens, buffers], [2, 6]);
+    await assert.rejects(service.refreshLoginBuffer(makeSnapshot(), { ...options, shouldContinue: () => buffers < 7 }));
+    assert.deepEqual([tokens, buffers], [3, 7]);
+});
+
 test('应用宝2完整刷新：换 buffer 失败后新 token 检查点仍可落盘并附在错误上', async t => {
     let persisted = null;
     let bufferCalls = 0;
